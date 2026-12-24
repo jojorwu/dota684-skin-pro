@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::vdf;
 
@@ -154,6 +154,10 @@ impl Vpk {
     /// Для PK20 определяем, абсолютные смещения или относительно секции данных.
     fn detect_mode(&mut self) -> Result<(), String> {
         let probe = "scripts/npc/npc_heroes.txt";
+        if !self.contains(probe) {
+            // Пробника нет — нет оснований менять предположение об абсолютных смещениях.
+            return Ok(());
+        }
         let Ok(bytes) = self.read_pk20(probe, true) else {
             self.pk20_absolute = false;
             return Ok(());
@@ -183,10 +187,17 @@ impl Vpk {
     /// Открыть чанк pak01_XXX.vpk (кэш).
     fn pak_file(&mut self, index: u16) -> Result<File, String> {
         if let Some(f) = self.paks.get(&index) {
-            return Ok(f.try_clone().map_err(|e| e.to_string())?);
+            return f.try_clone().map_err(|e| e.to_string());
         }
-        let pak_path = self.dir_path.replace("english", "").replace("dir.", &format!("{:03}.", index));
-        let f = File::open(&pak_path).map_err(|e| format!("не удалось открыть чанк {}: {e}", pak_path))?;
+        // Меняем только имя файла: "pak01_dir.vpk" -> "pak01_NNN.vpk" в той же папке.
+        let dir = Path::new(&self.dir_path);
+        let file_name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("pak01_dir.vpk");
+        let new_name = file_name.replace("dir.", &format!("{:03}.", index));
+        let pak_path = match dir.parent() {
+            Some(p) => p.join(&new_name),
+            None => PathBuf::from(&new_name),
+        };
+        let f = File::open(&pak_path).map_err(|e| format!("не удалось открыть чанк {}: {e}", pak_path.display()))?;
         self.paks.insert(index, f.try_clone().map_err(|e| e.to_string())?);
         Ok(f)
     }
@@ -223,9 +234,4 @@ impl Vpk {
     pub fn len(&self) -> usize {
         self.entries.len()
     }
-}
-
-/// Быстрая проверка: есть ли рядом pak01_dir.vpk.
-pub fn vpk_exists(dir: &Path) -> bool {
-    dir.join("pak01_dir.vpk").exists()
 }

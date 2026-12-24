@@ -137,10 +137,8 @@ pub fn cleanup_empty_dirs(dota_dir: &Path, deleted_full_paths: &[PathBuf]) {
     let mut list: Vec<PathBuf> = dirs.into_iter().collect();
     list.sort_by_key(|b| std::cmp::Reverse(b.components().count()));
     for folder in list {
-        if folder.is_dir() {
-            if fs::read_dir(&folder).map(|mut d| d.next().is_none()).unwrap_or(false) {
-                let _ = fs::remove_dir(&folder);
-            }
+        if folder.is_dir() && fs::read_dir(&folder).map(|mut d| d.next().is_none()).unwrap_or(false) {
+            let _ = fs::remove_dir(&folder);
         }
     }
 }
@@ -158,11 +156,9 @@ pub fn remove_mod(dota_dir: &Path, index: usize) -> Result<usize, String> {
     for item in &files {
         if let Some(rel) = item.as_str() {
             let full = dota_dir.join(rel);
-            if full.exists() {
-                if fs::remove_file(&full).is_ok() {
-                    deleted.push(rel.to_string());
-                    deleted_full.push(full);
-                }
+            if full.exists() && fs::remove_file(&full).is_ok() {
+                deleted.push(rel.to_string());
+                deleted_full.push(full);
             }
         }
     }
@@ -172,9 +168,9 @@ pub fn remove_mod(dota_dir: &Path, index: usize) -> Result<usize, String> {
     Ok(deleted.len())
 }
 
-/// Полный сброс: удаляет все файлы из реестра и очищает реестр.
+/// Полный сброс: удаляет файлы установленных модов из реестра и очищает реестр.
+/// ВНИМАНИЕ: не сканирует папку — посторонние файлы не трогаются.
 pub fn reset_all(dota_dir: &Path) -> Result<usize, String> {
-    sync_preexisting_mods(dota_dir);
     let registry = load_registry(dota_dir);
     let mut all: BTreeSet<String> = BTreeSet::new();
     for v in registry.values() {
@@ -193,11 +189,9 @@ pub fn reset_all(dota_dir: &Path) -> Result<usize, String> {
     let mut count = 0;
     for rel in &all {
         let full = dota_dir.join(rel);
-        if full.exists() {
-            if fs::remove_file(&full).is_ok() {
-                count += 1;
-                deleted_full.push(full);
-            }
+        if full.exists() && fs::remove_file(&full).is_ok() {
+            count += 1;
+            deleted_full.push(full);
         }
     }
     cleanup_empty_dirs(dota_dir, &deleted_full);

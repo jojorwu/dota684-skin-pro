@@ -117,7 +117,9 @@ pub struct Database {
     pub hero_ambient_items: HashMap<String, AmbientInfo>,
 }
 
-fn parse_visuals(visuals: &Vdf) -> (BTreeMap<String, String>, BTreeMap<String, String>, BTreeMap<String, String>, String, String, Vec<String>) {
+type Visuals = (BTreeMap<String, String>, BTreeMap<String, String>, BTreeMap<String, String>, String, String, Vec<String>);
+
+fn parse_visuals(visuals: &Vdf) -> Visuals {
     let mut particle_mods = BTreeMap::new();
     let mut icon_mods = BTreeMap::new();
     let mut sound_mods = BTreeMap::new();
@@ -162,7 +164,7 @@ fn parse_visuals(visuals: &Vdf) -> (BTreeMap<String, String>, BTreeMap<String, S
 const SLOT_KEYWORDS: &[&str] = &["head", "arms", "shoulder", "back", "belt", "legs", "tail", "neck", "misc", "mount", "offhand"];
 
 fn norm(s: &str) -> String {
-    s.replace('\\', "/")
+    s.replace('\\', "/").trim_start_matches('/').to_string()
 }
 
 pub fn build(vpk: &mut Vpk) -> Result<Database, String> {
@@ -301,12 +303,10 @@ pub fn build(vpk: &mut Vpk) -> Result<Database, String> {
 
     // Сортировка как в прототипе: сначала БАЗА (default_item), потом остальное, по алфавиту.
     for hd in db.heroes.values_mut() {
-        hd.targets.sort_by(|a, b| {
-            let ka = if a.prefab == "default_item" { 0 } else { 1 };
-            let kb = if b.prefab == "default_item" { 0 } else { 1 };
-            ka.cmp(&kb).then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        hd.targets.sort_by_key(|e| {
+            (if e.prefab == "default_item" { 0 } else { 1 }, e.name.to_lowercase())
         });
-        hd.cosmetics.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        hd.cosmetics.sort_by_key(|e| e.name.to_lowercase());
     }
 
     Ok(db)

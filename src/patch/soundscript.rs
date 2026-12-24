@@ -22,7 +22,7 @@ fn collect_blocks(lines: &[String]) -> BTreeMap<String, Vec<String>> {
                 while j < n {
                     let l = &lines[j];
                     block_lines.push(l.clone());
-                    depth += l.matches('{').count() as i32 - l.matches('}').count() as i32;
+                    depth += super::brace_delta(l);
                     j += 1;
                     if depth <= 0 {
                         break;
@@ -67,8 +67,7 @@ pub fn patch_soundscript_text(raw_text: &str, sound_mods: &BTreeMap<String, Stri
                     if end_idx < out_lines.len() && out_lines[end_idx].trim().starts_with('{') {
                         let mut d = 0i32;
                         while end_idx < out_lines.len() {
-                            d += out_lines[end_idx].matches('{').count() as i32
-                                - out_lines[end_idx].matches('}').count() as i32;
+                            d += super::brace_delta(&out_lines[end_idx]);
                             end_idx += 1;
                             if d <= 0 {
                                 break;

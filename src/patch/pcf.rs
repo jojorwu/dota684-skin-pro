@@ -45,7 +45,9 @@ pub fn patch_pcf_binary(raw_bytes: &[u8], replacements: &BTreeMap<String, String
             new_table.push(0);
         }
     }
-    new_table.push(0);
+    if !strings.is_empty() {
+        new_table.push(0);
+    }
 
     let mut out = Vec::with_capacity(header.len() + new_table.len() + rest_of_file.len());
     out.extend_from_slice(header);

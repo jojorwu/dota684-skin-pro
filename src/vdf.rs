@@ -4,6 +4,8 @@
 pub enum Vdf {
     Str(String),
     Obj(Vec<(String, Vdf)>),
+    /// Массивы парсятся, но потребителем пока не читаются.
+    #[allow(dead_code)]
     Arr(Vec<Vdf>),
 }
 
@@ -65,15 +67,24 @@ impl<'a> Parser<'a> {
             return None;
         }
         self.pos += 1;
-        let start = self.pos;
-        while self.pos < self.b.len() && self.b[self.pos] != b'"' {
+        let mut out = Vec::new();
+        while self.pos < self.b.len() {
+            let c = self.b[self.pos];
+            if c == b'"' {
+                self.pos += 1;
+                return Some(String::from_utf8_lossy(&out).into_owned());
+            }
+            if c == b'\\' && self.pos + 1 < self.b.len() {
+                // Экранированный символ: берём его как есть (\" \n \\ ...).
+                out.push(self.b[self.pos + 1]);
+                self.pos += 2;
+                continue;
+            }
+            out.push(c);
             self.pos += 1;
         }
-        let s = String::from_utf8_lossy(&self.b[start..self.pos]).into_owned();
-        if self.peek() == Some(b'"') {
-            self.pos += 1;
-        }
-        Some(s)
+        // Незакрытая кавычка: возвращаем накопленное.
+        Some(String::from_utf8_lossy(&out).into_owned())
     }
 
     fn read_bare(&mut self) -> Option<String> {
@@ -182,5 +193,11 @@ mod tests {
         assert_eq!(v.get("ROOT").unwrap().get("a").unwrap().as_str(), Some("1"));
         assert_eq!(v.get("ROOT").unwrap().get("b").unwrap().get("c").unwrap().as_str(), Some("x"));
         assert!(v.get("ROOT").unwrap().get("arr").unwrap().is_obj() == false);
+    }
+
+    #[test]
+    fn escaped_quotes_in_strings() {
+        let v = parse(r#"{"a" "he said \"hi\""}"#);
+        assert_eq!(v.get("a").unwrap().as_str(), Some("he said \"hi\""));
     }
 }

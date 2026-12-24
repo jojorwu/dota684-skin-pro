@@ -144,7 +144,7 @@ fn build_particle_replacements(s: &State, source: &ItemEntry, target: &ItemEntry
         // Сортировка по приоритету: trail/foot/step в конец, eye ближе к началу.
         base_attached.sort_by_key(|b| attachment_priority(b));
 
-        let used_targets: std::collections::BTreeSet<String> = replacements.values().cloned().collect();
+        let mut used_targets: std::collections::BTreeSet<String> = replacements.values().cloned().collect();
 
         for src_sys in &source.attached {
             if replacements.contains_key(src_sys) {
@@ -172,7 +172,8 @@ fn build_particle_replacements(s: &State, source: &ItemEntry, target: &ItemEntry
             }
             if let Some(dst) = chosen_dst {
                 if src_sys != &dst {
-                    replacements.insert(src_sys.clone(), dst);
+                    replacements.insert(src_sys.clone(), dst.clone());
+                    used_targets.insert(dst.clone());
                 }
             }
         }
@@ -193,15 +194,26 @@ const ICON_LOCATIONS: &[(&str, &str)] = &[
 
 pub fn apply_skin(hero: &str, target_id: &str, source_id: &str) -> Result<Value, String> {
     with_state(|s| {
-        let hd = s.db.heroes.get(hero).ok_or_else(|| "герой не найден".to_string())?;
-        let target = hd.targets.iter().find(|e| e.id == target_id).cloned().ok_or("целевой предмет не найден")?;
-        let source = hd.cosmetics.iter().find(|e| e.id == source_id).cloned().ok_or("скин не найден")?;
-        drop(hd);
-        let raw_hero = target.raw_hero.clone();
         let mut created: Vec<String> = Vec::new();
+        let result = apply_inner(s, hero, target_id, source_id, &mut created);
+        if result.is_err() {
+            // Откат: удаляем записанные файлы, чтобы не оставлять сирот вне реестра.
+            for rel in &created {
+                let _ = std::fs::remove_file(s.dota_dir.join(rel));
+            }
+        }
+        result
+    })
+}
+
+fn apply_inner(s: &mut State, hero: &str, target_id: &str, source_id: &str, created: &mut Vec<String>) -> Result<Value, String> {
+    let hd = s.db.heroes.get(hero).ok_or_else(|| "герой не найден".to_string())?;
+    let target = hd.targets.iter().find(|e| e.id == target_id).cloned().ok_or("целевой предмет не найден")?;
+    let source = hd.cosmetics.iter().find(|e| e.id == source_id).cloned().ok_or("скин не найден")?;
+    let raw_hero = target.raw_hero.clone();
 
         // 1. Модель предмета.
-        let mut models_copied = copy_model_files(s, &source.model, &target.model, &mut created)?;
+        let mut models_copied = copy_model_files(s, &source.model, &target.model, created)?;
 
         // 2. Тело героя (base_model Арканы).
         if !source.base_mod.is_empty() {
@@ -211,11 +223,11 @@ pub fn apply_skin(hero: &str, target_id: &str, source_id: &str) -> Result<Value,
                 .get(&raw_hero)
                 .cloned()
                 .unwrap_or_else(|| format!("models/heroes/{}/{}/{}.mdl", raw_hero, raw_hero, raw_hero));
-            models_copied += copy_model_files(s, &source.base_mod, &orig_body, &mut created)?;
+            models_copied += copy_model_files(s, &source.base_mod, &orig_body, created)?;
         }
         // 2.1. Пьедестал профиля — копируем как есть.
         if !source.pedestal_mod.is_empty() {
-            models_copied += copy_model_files(s, &source.pedestal_mod, &source.pedestal_mod, &mut created)?;
+            models_copied += copy_model_files(s, &source.pedestal_mod, &source.pedestal_mod, created)?;
         }
 
         // 3. Частицы.
@@ -225,7 +237,7 @@ pub fn apply_skin(hero: &str, target_id: &str, source_id: &str) -> Result<Value,
             let replacements = build_particle_replacements(s, &source, &target, &raw_hero);
             let raw_pcf = s.vpk.read(&source.pcf)?;
             let patched = patch::pcf::patch_pcf_binary(&raw_pcf, &replacements);
-            registry::write_tracked_file(&s.dota_dir, &dst_pcf_rel, &patched, &mut created).map_err(|e| e.to_string())?;
+            registry::write_tracked_file(&s.dota_dir, &dst_pcf_rel, &patched, created).map_err(|e| e.to_string())?;
             let base = dst_pcf_rel.rsplit('/').next().unwrap_or(&dst_pcf_rel);
             pcf_info = format!("Эффекты: {} шт. ({})", replacements.len(), base);
         }
@@ -241,7 +253,7 @@ pub fn apply_skin(hero: &str, target_id: &str, source_id: &str) -> Result<Value,
             };
             let patched_ig = patch::items_game::patch_items_game_text(&base_ig_txt, &target.id, &source.id);
             if patched_ig != base_ig_txt {
-                registry::write_tracked_file(&s.dota_dir, items_game_rel, patched_ig.as_bytes(), &mut created)
+                registry::write_tracked_file(&s.dota_dir, items_game_rel, patched_ig.as_bytes(), created)
                     .map_err(|e| e.to_string())?;
             }
         }
@@ -254,7 +266,7 @@ pub fn apply_skin(hero: &str, target_id: &str, source_id: &str) -> Result<Value,
                 if s.vpk.contains(&src_icon_path) {
                     let data = s.vpk.read(&src_icon_path)?;
                     let dst_icon_rel = format!("{}/{}{}", folder, old_icon, ext);
-                    registry::write_tracked_file(&s.dota_dir, &dst_icon_rel, &data, &mut created).map_err(|e| e.to_string())?;
+                    registry::write_tracked_file(&s.dota_dir, &dst_icon_rel, &data, created).map_err(|e| e.to_string())?;
                     icons_copied += 1;
                 }
             }
@@ -268,7 +280,7 @@ pub fn apply_skin(hero: &str, target_id: &str, source_id: &str) -> Result<Value,
                     let raw_snd = s.vpk.read_str(&snd_rel)?;
                     let patched_snd = patch::soundscript::patch_soundscript_text(&raw_snd, &source.sounds);
                     if patched_snd != raw_snd {
-                        registry::write_tracked_file(&s.dota_dir, &snd_rel, patched_snd.as_bytes(), &mut created)
+                        registry::write_tracked_file(&s.dota_dir, &snd_rel, patched_snd.as_bytes(), created)
                             .map_err(|e| e.to_string())?;
                         sounds_patched = source.sounds.len();
                     }
@@ -295,7 +307,6 @@ pub fn apply_skin(hero: &str, target_id: &str, source_id: &str) -> Result<Value,
             "icons": icons_copied,
             "sounds": sounds_patched,
         }))
-    })
 }
 
 pub fn list_mods() -> Result<Value, String> {

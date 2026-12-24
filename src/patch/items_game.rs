@@ -15,7 +15,7 @@ fn find_item_span(lines: &[String], item_id: &str) -> Option<(usize, usize, usiz
                 let mut depth = 0i32;
                 let mut end_j = j;
                 while end_j < n {
-                    depth += lines[end_j].matches('{').count() as i32 - lines[end_j].matches('}').count() as i32;
+                    depth += super::brace_delta(&lines[end_j]);
                     end_j += 1;
                     if depth <= 0 {
                         break;
@@ -59,7 +59,7 @@ pub fn patch_items_game_text(raw_text: &str, target_id: &str, source_id: &str) -
                 let mut d = 0i32;
                 let mut end_m = m;
                 while end_m < src_lines.len() {
-                    d += src_lines[end_m].matches('{').count() as i32 - src_lines[end_m].matches('}').count() as i32;
+                    d += super::brace_delta(&src_lines[end_m]);
                     end_m += 1;
                     if d <= 0 {
                         break;
@@ -93,7 +93,7 @@ pub fn patch_items_game_text(raw_text: &str, target_id: &str, source_id: &str) -
                 let mut d = 0i32;
                 let mut end_m = m;
                 while end_m < dst_inner.len() {
-                    d += dst_inner[end_m].matches('{').count() as i32 - dst_inner[end_m].matches('}').count() as i32;
+                    d += super::brace_delta(&dst_inner[end_m]);
                     end_m += 1;
                     if d <= 0 {
                         break;
