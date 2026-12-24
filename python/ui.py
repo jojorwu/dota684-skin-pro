@@ -1,185 +1,323 @@
-"""UI Dota 6.84 SkinChanger (tkinter) поверх Rust-ядра dota_core."""
-import json
+"""Dota 6.84 SkinChanger — нативный интерфейс на tkinter поверх Rust-ядра dota_core.
+
+Дизайн: тёмная панель в духе лаунчера DotaClassic — каменный графит, золото
+и киноварь, Georgia как дисплейный шрифт, моно для чисел и слотов.
+"""
 import os
+import queue
 import sys
+import threading
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import filedialog
 
 import binding
 
 if getattr(sys, "frozen", False):
-    # В собранном exe конфиг храним рядом с exe, а не во временной папке.
     CFG_FILE = os.path.join(os.path.dirname(sys.executable), "dota_path.txt")
 else:
     CFG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dota_path.txt")
 
+DEFAULT_DOTA_DIR = r"D:\Dota 6.84\dota"
 
-class AutocompleteField(tk.Frame):
-    """Поле ввода с выпадающим автодополнением (как в прототипе)."""
+# Один графитовый рамп, золото — единственный акцент, киноварь — только деструктив.
+CANVAS = "#0c0c0c"
+SURFACE = "#121315"
+RAISED = "#1c2024"
+INTERACTIVE = "#242c34"
+HOVER = "#191b1e"
+HAIRLINE = "#232529"
 
-    def __init__(self, parent, on_select_callback=None, width=80):
-        super().__init__(parent)
-        self.on_select_callback = on_select_callback
-        self.all_items = []
-        self.popup = None
-        self.listbox = None
+TEXT = "#d9d9d9"
+STRONG = "#eeeeee"
+MUTED = "#aaaaaa"
+DIM = "#838282"
+FAINT = "#535252"
 
-        row = tk.Frame(self)
-        row.pack(fill="x")
+GOLD = "#f8d300"
+GOLD_HOVER = "#e0be00"
+RED = "#c23c2a"
+RED_SOFT = "#2a1613"
+GREEN = "#92a525"
+ON_ACCENT = "#111315"
 
+ROW_H = 34
+PAD = 16
+
+F_DISPLAY = ("Georgia", 19)
+F_TITLE = ("Georgia", 13)
+F_UI = ("Segoe UI", 10)
+F_UI_BIG = ("Segoe UI", 11)
+F_MONO = ("Consolas", 9)
+F_SMALL = ("Segoe UI", 9)
+
+
+def _strip_slot(label):
+    """Слот уже выведен в моно-колонку справа, из заголовка его убираем."""
+    head = label.split(" [")[0]
+    return head.strip() or label
+
+
+def plural_files(n):
+    if n % 10 == 1 and n % 100 != 11:
+        return "файл"
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return "файла"
+    return "файлов"
+
+
+class Button(tk.Label):
+    """Плоская кнопка: primary — золото, ghost — нейтральная, danger — киноварь."""
+
+    def __init__(self, parent, text, kind="ghost", command=None, fill=None):
+        palette = {
+            "primary": (GOLD, ON_ACCENT, GOLD_HOVER),
+            "ghost": (INTERACTIVE, TEXT, "#2d3842"),
+            "danger": (SURFACE, RED, RED_SOFT),
+        }
+        bg, fg, hover_bg = palette[kind]
+        super().__init__(
+            parent, text=text, bg=bg, fg=fg, cursor="hand2",
+            font=F_UI_BIG if kind == "primary" else F_UI,
+            anchor="center", padx=18, pady=9,
+        )
+        self._bg, self._fg, self._hover_bg, self._kind = bg, fg, hover_bg, kind
+        self._command = command
+        self.bind("<Button-1>", lambda e: self._command() if self._command else None)
+        self.bind("<Enter>", lambda e: self.configure(bg=self._hover_bg))
+        self.bind("<Leave>", lambda e: self.configure(bg=self._bg))
+        if fill:
+            self.pack(fill=fill)
+
+    def set_enabled(self, enabled):
+        self.configure(fg=self._fg if enabled else FAINT)
+
+
+class RowList(tk.Frame):
+    """Список строк собственной отрисовки: наведение, выбор, золотая линия слева."""
+
+    def __init__(self, parent, on_pick=None, empty_text=""):
+        super().__init__(parent, bg=CANVAS)
+        self.on_pick = on_pick
+        self.empty_text = empty_text
+        self.items = []
+        self.rows = []
+        self.selected = -1
+
+        self.canvas = tk.Canvas(self, bg=CANVAS, highlightthickness=0, bd=0)
+        self.inner = tk.Frame(self.canvas, bg=CANVAS)
+        self._win = self.canvas.create_window(0, 0, window=self.inner, anchor="nw")
+        self.canvas.pack(side="left", fill="both", expand=True)
+
+        self._empty = None
+        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(self._win, width=e.width))
+        self.inner.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        for widget in (self.canvas, self.inner):
+            widget.bind("<MouseWheel>", self._wheel)
+
+    def _wheel(self, event):
+        first, last = self.canvas.yview()
+        step = -0.07 if event.delta > 0 else 0.07
+        self.canvas.yview_moveto(max(0.0, min(1.0, first + step)))
+
+    def _set_empty(self, text):
+        if text:
+            self._empty = tk.Label(self.inner, text=text, bg=CANVAS, fg=FAINT, font=F_SMALL, anchor="w")
+            self._empty.pack(fill="x", padx=PAD, pady=12)
+        elif self._empty is not None:
+            self._empty.destroy()
+            self._empty = None
+
+    def set_items(self, items):
+        for row in self.rows:
+            row["frame"].destroy()
+        self.rows = []
+        self.items = list(items)
+        self.selected = -1
+        self.canvas.yview_moveto(0)
+        self._set_empty(self.empty_text if not self.items else "")
+        for index, item in enumerate(self.items):
+            self.rows.append(self._make_row(index, item))
+
+    def _make_row(self, index, item):
+        frame = tk.Frame(self.inner, bg=CANVAS, height=ROW_H)
+        frame.pack(fill="x")
+        frame.pack_propagate(False)
+
+        bar = tk.Frame(frame, bg=CANVAS, width=2)
+        bar.pack(side="left", fill="y")
+
+        tag = item.get("tag")
+        tag_label = None
+        if tag:
+            tag_label = tk.Label(frame, text=tag, bg=CANVAS, fg=DIM, font=F_MONO, width=4, anchor="w")
+            tag_label.pack(side="left", padx=(PAD - 2, 0))
+
+        meta_label = None
+        if item.get("meta"):
+            meta_label = tk.Label(frame, text=item["meta"], bg=CANVAS, fg=FAINT, font=F_MONO, anchor="e")
+            meta_label.pack(side="right", padx=(0, PAD))
+
+        title_label = tk.Label(
+            frame, text=item["title"], bg=CANVAS, fg=TEXT, font=F_UI, anchor="w",
+        )
+        title_label.pack(side="left", fill="x", expand=True, padx=(0 if tag else PAD, 8))
+
+        parts = [frame, bar, title_label]
+        if tag_label:
+            parts.append(tag_label)
+        if meta_label:
+            parts.append(meta_label)
+
+        for widget in parts:
+            widget.bind("<Button-1>", lambda e, i=index: self.pick(i))
+            widget.bind("<Enter>", lambda e: self._paint_row(index, hover=True))
+            widget.bind("<Leave>", lambda e: self._paint_row(index, hover=False))
+
+        return {"frame": frame, "bar": bar, "title": title_label, "tag": tag_label, "meta": meta_label}
+
+    def _paint_row(self, index, hover=False):
+        row = self.rows[index]
+        active = index == self.selected
+        bg = RAISED if active else (HOVER if hover else CANVAS)
+        fg = STRONG if active else TEXT
+        row["frame"].configure(bg=bg)
+        row["title"].configure(bg=bg, fg=fg)
+        row["bar"].configure(bg=GOLD if active else CANVAS)
+        for label in (row["tag"], row["meta"]):
+            if label is not None:
+                label.configure(bg=bg, fg=GOLD if active and label is row["tag"] else (DIM if label is row["tag"] else FAINT))
+
+    def paint_all(self):
+        for index in range(len(self.rows)):
+            self._paint_row(index)
+
+    def pick(self, index, notify=True):
+        if not (0 <= index < len(self.items)):
+            return
+        self.selected = index
+        self.paint_all()
+        if notify and self.on_pick:
+            self.on_pick(self.items[index], index)
+
+    def current(self):
+        if 0 <= self.selected < len(self.items):
+            return self.items[self.selected]
+        return None
+
+    def move(self, delta):
+        if not self.items:
+            return
+        index = max(0, min(len(self.items) - 1, self.selected + delta))
+        self.pick(index)
+        self.canvas.yview_moveto(max(0.0, min(1.0, index / max(1, len(self.items)))))
+
+
+class SearchField(tk.Frame):
+    """Поиск с плейсхолдером и моно-счётчиком найденного."""
+
+    def __init__(self, parent, placeholder, on_change=None, width=None):
+        super().__init__(parent, bg=SURFACE, highlightbackground=HAIRLINE, highlightthickness=1)
+        self.placeholder = placeholder
+        self.on_change = on_change
         self.var = tk.StringVar()
-        self.entry = tk.Entry(row, textvariable=self.var, font=("Segoe UI", 10))
-        self.entry.pack(side="left", fill="x", expand=True, ipady=2)
+        self.entry = tk.Entry(
+            self, textvariable=self.var, bg=SURFACE, fg=TEXT, insertbackground=GOLD,
+            relief="flat", bd=0, font=F_UI,
+        )
+        self.entry.pack(side="left", fill="x", expand=True, padx=(12, 8), ipady=6)
+        self.count = tk.Label(self, text="", bg=SURFACE, fg=FAINT, font=F_MONO)
+        self.count.pack(side="right", padx=(0, 12))
+        self.entry.bind("<KeyRelease>", self._changed)
+        self.entry.bind("<FocusIn>", lambda e: self._placeholder(False))
+        self.entry.bind("<FocusOut>", lambda e: self._placeholder(not self.get()))
+        self._placeholder(True)
 
-        self.arrow_btn = tk.Button(row, text="▼", width=3, command=self.toggle_dropdown)
-        self.arrow_btn.pack(side="right")
-
-        self.entry.bind("<KeyRelease>", self._on_key_release)
-        self.entry.bind("<Down>", self._on_arrow_down)
-        self.entry.bind("<Up>", self._on_arrow_up)
-        self.entry.bind("<Return>", self._on_enter)
-        self.entry.bind("<Escape>", lambda e: self.hide_popup())
-        self.entry.bind("<FocusOut>", self._on_focus_out)
-
-    def set_items(self, items, clear_text=False):
-        self.all_items = list(items)
-        if clear_text:
-            self.var.set("")
-        if self.popup and self.popup.winfo_exists():
-            self._update_popup(self._filter_items())
+    def _placeholder(self, show):
+        self.entry.configure(fg=FAINT if show else TEXT)
+        self.var.set(self.placeholder if show else self.var.get())
 
     def get(self):
-        return self.var.get()
+        value = self.var.get().strip()
+        return "" if value == self.placeholder else value
 
-    def set(self, value):
-        self.var.set(value)
-        self.entry.icursor(tk.END)
+    def _changed(self, _event):
+        if self.on_change:
+            self.on_change()
 
-    def _filter_items(self):
-        query = self.var.get().strip().lower()
-        if not query:
-            return self.all_items
-        return [item for item in self.all_items if query in item.lower()]
+    def set_count(self, text):
+        self.count.configure(text=text)
 
-    def toggle_dropdown(self):
-        if self.popup and self.popup.winfo_exists():
-            self.hide_popup()
-        else:
-            self.entry.focus_set()
-            self._update_popup(self._filter_items())
 
-    def _on_key_release(self, event):
-        if event.keysym in ("Up", "Down", "Left", "Right", "Return", "Escape", "Tab",
-                            "Shift_L", "Shift_R", "Control_L", "Control_R"):
-            return
-        matches = self._filter_items()
-        self._update_popup(matches)
+class StatusDot(tk.Canvas):
+    def __init__(self, parent, color):
+        super().__init__(parent, width=8, height=8, bg=parent["bg"], highlightthickness=0, bd=0)
+        self.set(color)
 
-        typed = self.var.get().strip().lower()
-        exact = next((item for item in matches if item.lower() == typed), None)
-        if exact and self.on_select_callback:
-            self.on_select_callback(exact)
+    def set(self, color):
+        self.delete("all")
+        self.create_oval(1, 1, 7, 7, fill=color, outline="")
 
-    def _update_popup(self, matches):
-        if not matches:
-            self.hide_popup()
-            return
 
-        if not self.popup or not self.popup.winfo_exists():
-            self.popup = tk.Toplevel(self)
-            self.popup.wm_overrideredirect(True)
-            self.popup.attributes("-topmost", True)
+class Modal(tk.Toplevel):
+    """Тёмный диалог вместо messagebox; возвращает значение выбранного действия."""
 
-            frame = tk.Frame(self.popup, bd=1, relief="solid", bg="#ffffff")
-            frame.pack(fill="both", expand=True)
+    def __init__(self, root, title, lines, actions):
+        super().__init__(root)
+        self.result = None
+        self.overrideredirect(True)
+        self.configure(bg=RAISED, highlightbackground=HAIRLINE, highlightthickness=1)
 
-            sb = tk.Scrollbar(frame, orient="vertical")
-            self.listbox = tk.Listbox(
-                frame, yscrollcommand=sb.set, font=("Segoe UI", 9),
-                activestyle="none", selectbackground="#1976d2",
-                selectforeground="#ffffff", bd=0, highlightthickness=0,
+        tk.Label(self, text=title, bg=RAISED, fg=STRONG, font=F_TITLE, anchor="w").pack(
+            fill="x", padx=20, pady=(18, 8)
+        )
+        for line in lines:
+            tk.Label(self, text=line, bg=RAISED, fg=MUTED, font=F_UI, anchor="w", justify="left").pack(
+                fill="x", padx=20
             )
-            sb.config(command=self.listbox.yview)
-            self.listbox.pack(side="left", fill="both", expand=True)
-            sb.pack(side="right", fill="y")
 
-            self.listbox.bind("<Button-1>", self._on_listbox_click)
+        row = tk.Frame(self, bg=RAISED)
+        row.pack(anchor="e", padx=20, pady=(18, 18))
+        for label, kind, value in reversed(actions):
+            Button(row, label, kind=kind, command=lambda v=value: self._done(v)).pack(side="left", padx=(8, 0))
 
-        self.listbox.delete(0, tk.END)
-        for item in matches[:50]:
-            self.listbox.insert(tk.END, item)
+        self.update_idletasks()
+        width = max(self.winfo_reqwidth(), 400)
+        x = root.winfo_rootx() + (root.winfo_width() - width) // 2
+        y = root.winfo_rooty() + max(0, (root.winfo_height() - self.winfo_reqheight()) // 2)
+        self.geometry(f"{width}x{self.winfo_reqheight()}+{x}+{y}")
+        self.grab_set()
+        self.bind("<Escape>", lambda e: self._done(None))
 
-        x = self.entry.winfo_rootx()
-        y = self.entry.winfo_rooty() + self.entry.winfo_height()
-        w = self.entry.winfo_width()
-        self.popup.geometry(f"{w}x120+{x}+{y}")
+    def _done(self, value):
+        self.result = value
+        self.destroy()
 
-    def hide_popup(self):
-        if self.popup and self.popup.winfo_exists():
-            self.popup.destroy()
-        self.popup = None
-        self.listbox = None
-
-    def _on_focus_out(self, event):
-        self.after(160, self._check_focus_and_hide)
-
-    def _check_focus_and_hide(self):
-        try:
-            focused = self.winfo_toplevel().focus_get()
-            if focused not in (self.entry, self.listbox, self.arrow_btn):
-                self.hide_popup()
-        except Exception:
-            self.hide_popup()
-
-    def _on_arrow_down(self, event):
-        if not self.popup or not self.popup.winfo_exists():
-            self._update_popup(self._filter_items())
-            self.listbox.focus_set()
-            self.listbox.selection_clear(0, tk.END)
-            self.listbox.selection_set(0)
-            self.listbox.activate(0)
-
-    def _on_arrow_up(self, event):
-        if self.popup and self.popup.winfo_exists():
-            idx = self.listbox.curselection()
-            if idx:
-                i = max(0, idx[0] - 1)
-                self.listbox.selection_clear(0, tk.END)
-                self.listbox.selection_set(i)
-                self.listbox.activate(i)
-
-    def _on_enter(self, event):
-        if self.popup and self.popup.winfo_exists():
-            idx = self.listbox.curselection()
-            if idx:
-                self._choose_value(self.listbox.get(idx[0]))
-
-    def _on_listbox_click(self, event):
-        idx = self.listbox.curselection()
-        if idx:
-            self._choose_value(self.listbox.get(idx[0]))
-
-    def _choose_value(self, val):
-        self.set(val)
-        self.hide_popup()
-        if self.on_select_callback:
-            self.on_select_callback(val)
+    def ask(self):
+        self.root.wait_window(self)
+        return self.result
 
 
 class DotaSkinChangerApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("Dota 6.84 SkinChanger Pro (DotaLegacy)")
-        self.root.geometry("620x570")
-        self.root.resizable(False, False)
+        self.root.title("Dota 6.84 SkinChanger")
+        self.root.geometry("1160x720")
+        self.root.minsize(1020, 640)
+        self.root.configure(bg=CANVAS)
 
         self.dota_dir = self._load_saved_path()
         self.all_heroes = []
-        self.current_targets = {}   # label -> {"id", "slot"}
-        self.all_cosmetics = []     # [(label, {"id", "slot"})]
+        self.current_hero = None
+        self.current_targets = {}
+        self.all_cosmetics = {}
+        self.busy = False
+        self._queue = queue.Queue()
 
-        self._build_ui()
-        self.root.after(100, self.load_vpk_database)
+        self._build()
+        self.root.after(120, self._poll)
+        self.load_database()
+
+    # ---------- данные ----------
 
     def _load_saved_path(self):
         if os.path.exists(CFG_FILE):
@@ -189,164 +327,269 @@ class DotaSkinChangerApp:
                     return saved
             except Exception:
                 pass
-        return r"D:\Dota 6.84\dota"
+        return DEFAULT_DOTA_DIR
 
-    def _refresh_installed_listbox(self):
-        self.installed_listbox.delete(0, tk.END)
+    def load_database(self):
+        if self.busy:
+            return
+        self.busy = True
+        self.apply_button.set_enabled(False)
+        self.dot.set(GOLD)
+        self._status("Загрузка базы предметов")
+        threading.Thread(target=self._worker_load, daemon=True).start()
+
+    def _worker_load(self):
         try:
-            for mod in binding.list_mods():
-                self.installed_listbox.insert(tk.END, f"{mod['title']}  [{mod['files']} ф.]")
-        except Exception:
+            self._queue.put(("loaded", binding.load_database(self.dota_dir)))
+        except Exception as err:
+            self._queue.put(("error", str(err)))
+
+    def _poll(self):
+        try:
+            while True:
+                kind, payload = self._queue.get_nowait()
+                if kind == "loaded":
+                    self._on_loaded(payload)
+                else:
+                    self._on_error(payload)
+        except queue.Empty:
             pass
+        self.root.after(120, self._poll)
 
-    def _build_ui(self):
-        pad = {"fill": "x", "padx": 16, "pady": 5}
+    def _on_loaded(self, info):
+        self.busy = False
+        self.all_heroes = binding.get_heroes()
+        self._filter_heroes()
+        self.meta_label.configure(text=f"{info['heroes']} героев · {info['vpk_files']} файлов в pak01_dir.vpk")
+        self.apply_button.set_enabled(True)
+        self.dot.set(GREEN)
+        self._status("База предметов загружена")
+        self._refresh_mods()
 
-        top_frame = tk.Frame(self.root)
-        top_frame.pack(fill="x", padx=16, pady=(12, 4))
+    def _on_error(self, message):
+        self.busy = False
+        self.apply_button.set_enabled(False)
+        self.dot.set(RED)
+        self._status(message, error=True)
 
-        self.path_label = tk.Label(top_frame, text=f"Папка dota: {self.dota_dir}", fg="#444444", anchor="w")
-        self.path_label.pack(side="left", fill="x", expand=True)
-
-        tk.Button(top_frame, text="Выбрать папку", command=self.choose_dota_dir, width=15).pack(side="right")
-
-        self.status_label = tk.Label(
-            self.root, text="Загрузка базы предметов из pak01_dir.vpk...",
-            fg="#1565c0", font=("Segoe UI", 9, "bold"),
+    def _refresh_mods(self):
+        try:
+            mods = binding.list_mods()
+        except Exception:
+            mods = []
+        self.mod_list.set_items(
+            [{"title": m["title"], "meta": f"{m['files']} {plural_files(m['files'])}"} for m in mods]
         )
-        self.status_label.pack(pady=4)
+        total = sum(m["files"] for m in mods)
+        self.mods_meta.configure(text=f"{len(mods)} · {total} {plural_files(total)}" if mods else "пусто")
 
-        tk.Label(self.root, text="1. Выбери героя:", font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=16)
-        self.hero_field = AutocompleteField(self.root, on_select_callback=self.on_hero_selected)
-        self.hero_field.pack(**pad)
+    # ---------- сборка интерфейса ----------
 
-        tk.Label(self.root, text="2. Что заменяем (базовая вещь героя или надетый скин):",
-                 font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=16)
-        self.target_cb = ttk.Combobox(self.root, state="readonly", width=80)
-        self.target_cb.pack(**pad)
-        self.target_cb.bind("<<ComboboxSelected>>", self.on_target_selected)
+    def _build(self):
+        header = tk.Frame(self.root, bg=SURFACE, height=56)
+        header.pack(fill="x")
+        header.pack_propagate(False)
+        tk.Label(header, text="◆", bg=SURFACE, fg=GOLD, font=("Georgia", 13)).pack(side="left", padx=(PAD, 8))
+        tk.Label(header, text="Dota 6.84 SkinChanger", bg=SURFACE, fg=STRONG, font=F_TITLE).pack(side="left")
+        tk.Label(header, text="DotaClassic", bg=SURFACE, fg=DIM, font=F_SMALL).pack(side="left", padx=(10, 0))
 
-        tk.Label(self.root, text="3. На какой скин заменить:", font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=16)
-        self.skin_field = AutocompleteField(self.root)
-        self.skin_field.pack(**pad)
+        self.path_button = Button(header, "Папка клиента", kind="ghost", command=self.choose_dota_dir)
+        self.path_button.pack(side="right", padx=PAD)
+        self.path_label = tk.Label(header, text=self.dota_dir, bg=SURFACE, fg=FAINT, font=F_MONO)
+        self.path_label.pack(side="right", padx=(0, 12))
 
-        tk.Label(self.root, text="4. Активные моды:", font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=16, pady=(6, 0))
-        list_frame = tk.Frame(self.root)
-        list_frame.pack(fill="x", padx=16, pady=4)
+        tk.Frame(self.root, bg=HAIRLINE, height=1).pack(fill="x")
 
-        scrollbar = tk.Scrollbar(list_frame, orient="vertical")
-        self.installed_listbox = tk.Listbox(list_frame, height=5, yscrollcommand=scrollbar.set, font=("Segoe UI", 9))
-        scrollbar.config(command=self.installed_listbox.yview)
-        self.installed_listbox.pack(side="left", fill="x", expand=True)
-        scrollbar.pack(side="right", fill="y")
+        body = tk.Frame(self.root, bg=CANVAS)
+        body.pack(fill="both", expand=True)
 
-        btn_frame = tk.Frame(self.root)
-        btn_frame.pack(pady=12)
+        left = tk.Frame(body, bg=CANVAS, width=300)
+        left.pack(side="left", fill="y")
+        left.pack_propagate(False)
+        tk.Label(left, text="Герой", bg=CANVAS, fg=MUTED, font=F_UI).pack(anchor="w", padx=PAD, pady=(16, 8))
+        self.hero_search = SearchField(left, "Поиск героя", on_change=self._filter_heroes)
+        self.hero_search.pack(fill="x", padx=PAD)
+        self.hero_list = RowList(left, on_pick=self.on_hero_selected, empty_text="Героев нет")
+        self.hero_list.pack(fill="both", expand=True, pady=(12, 0))
 
-        self.apply_btn = tk.Button(
-            btn_frame, text="Применить скин", command=self.apply_skin,
-            bg="#2e7d32", fg="white", font=("Segoe UI", 10, "bold"),
-            width=19, height=2, state="disabled",
-        )
-        self.apply_btn.pack(side="left", padx=6)
+        tk.Frame(body, bg=HAIRLINE, width=1).pack(side="left", fill="y")
 
-        tk.Button(
-            btn_frame, text="Удалить выбранный", command=self.remove_selected_skin,
-            bg="#ef6c00", fg="white", font=("Segoe UI", 10, "bold"), width=19, height=2,
-        ).pack(side="left", padx=6)
+        center = tk.Frame(body, bg=CANVAS)
+        center.pack(side="left", fill="both", expand=True)
+        head = tk.Frame(center, bg=CANVAS)
+        head.pack(fill="x", padx=PAD, pady=(16, 14))
+        self.hero_title = tk.Label(head, text="Выбери героя", bg=CANVAS, fg=STRONG, font=F_DISPLAY, anchor="w")
+        self.hero_title.pack(anchor="w")
+        self.meta_label = tk.Label(head, text="База не загружена", bg=CANVAS, fg=DIM, font=F_SMALL, anchor="w")
+        self.meta_label.pack(anchor="w", pady=(2, 0))
 
-        tk.Button(
-            btn_frame, text="Сбросить все скины", command=self.reset_all_skins,
-            bg="#c62828", fg="white", font=("Segoe UI", 10, "bold"), width=19, height=2,
-        ).pack(side="left", padx=6)
+        tk.Label(center, text="Заменяем", bg=CANVAS, fg=MUTED, font=F_UI).pack(anchor="w", padx=PAD)
+        self.target_list = RowList(center, on_pick=self.on_target_selected, empty_text="Выбери героя слева")
+        self.target_list.pack(fill="both", expand=True, pady=(8, 16))
+
+        tk.Frame(center, bg=HAIRLINE, height=1).pack(fill="x", padx=PAD)
+
+        skin_head = tk.Frame(center, bg=CANVAS)
+        skin_head.pack(fill="x", padx=PAD, pady=(14, 8))
+        tk.Label(skin_head, text="Скин", bg=CANVAS, fg=MUTED, font=F_UI).pack(side="left")
+        self.skin_search = SearchField(skin_head, "Поиск скина", on_change=self._filter_skins)
+        self.skin_search.pack(side="right", fill="x", expand=True, padx=(16, 0))
+
+        self.skin_list = RowList(center, on_pick=self.on_skin_selected, empty_text="Сначала выбери вещь")
+        self.skin_list.pack(fill="both", expand=True)
+
+        right = tk.Frame(body, bg=SURFACE, width=330)
+        right.pack(side="right", fill="y")
+        right.pack_propagate(False)
+        tk.Frame(body, bg=HAIRLINE, width=1).pack(side="right", fill="y")
+
+        preview = tk.Frame(right, bg=SURFACE)
+        preview.pack(fill="x", padx=16, pady=(16, 0))
+        stage = tk.Canvas(preview, bg=CANVAS, height=168, highlightthickness=1, highlightbackground=HAIRLINE, bd=0)
+        stage.pack(fill="x")
+        stage.create_text(165, 74, text="3D-предпросмотр", fill=FAINT, font=F_UI, anchor="center")
+        stage.create_text(165, 94, text="место под будущую версию", fill=FAINT, font=F_MONO, anchor="center")
+
+        mods_head = tk.Frame(right, bg=SURFACE)
+        mods_head.pack(fill="x", padx=16, pady=(20, 8))
+        tk.Label(mods_head, text="Установленные моды", bg=SURFACE, fg=MUTED, font=F_UI).pack(side="left")
+        self.mods_meta = tk.Label(mods_head, text="", bg=SURFACE, fg=FAINT, font=F_MONO)
+        self.mods_meta.pack(side="right")
+        self.mod_list = RowList(right, on_pick=lambda item, i: None, empty_text="Модов нет")
+        self.mod_list.pack(fill="both", expand=True, pady=(0, 12))
+
+        actions = tk.Frame(right, bg=SURFACE)
+        actions.pack(fill="x", padx=16, pady=(0, 16))
+        Button(actions, "Удалить выбранный", kind="danger", command=self.remove_selected_skin).pack(fill="x", pady=(0, 8))
+        Button(actions, "Сбросить все скины", kind="danger", command=self.reset_all_skins).pack(fill="x")
+
+        tk.Frame(self.root, bg=HAIRLINE, height=1).pack(fill="x")
+        footer = tk.Frame(self.root, bg=SURFACE, height=52)
+        footer.pack(fill="x")
+        footer.pack_propagate(False)
+        self.dot = StatusDot(footer, DIM)
+        self.dot.pack(side="left", padx=(PAD, 8))
+        self.status_label = tk.Label(footer, text="Готов", bg=SURFACE, fg=MUTED, font=F_SMALL)
+        self.status_label.pack(side="left")
+        tk.Label(footer, text="Enter — применить", bg=SURFACE, fg=FAINT, font=F_MONO).pack(side="right", padx=(0, 12))
+        self.apply_button = Button(footer, "Применить скин", kind="primary", command=self.apply_skin)
+        self.apply_button.pack(side="right", padx=(0, PAD))
+
+        self.root.bind("<Return>", lambda e: self.apply_skin())
+        self.root.bind("<Escape>", lambda e: None)
+
+    def _status(self, text, error=False):
+        self.status_label.configure(text=text, fg=RED if error else MUTED)
+
+    # ---------- действия ----------
 
     def choose_dota_dir(self):
-        selected = filedialog.askdirectory(title="Укажи папку dota (внутри которой лежит pak01_dir.vpk)")
+        selected = filedialog.askdirectory(title="Папка dota с pak01_dir.vpk")
         if not selected:
             return
-        vpk_check = os.path.join(selected, "pak01_dir.vpk")
-        if not os.path.exists(vpk_check):
-            messagebox.showerror("Неверная папка", "В выбранной папке не найден pak01_dir.vpk! Выбери именно подпапку dota.")
+        if not os.path.exists(os.path.join(selected, "pak01_dir.vpk")):
+            Modal(self.root, "Не та папка",
+                  ["Внутри нет pak01_dir.vpk.", "Нужна подпапка dota рядом с файлами клиента."],
+                  [("Понятно", "primary", None)]).ask()
             return
-
         self.dota_dir = os.path.normpath(selected)
         with open(CFG_FILE, "w", encoding="utf-8") as f:
             f.write(self.dota_dir)
-        self.path_label.config(text=f"Папка dota: {self.dota_dir}")
-        self.load_vpk_database()
+        self.path_label.configure(text=self.dota_dir)
+        self.load_database()
 
-    def load_vpk_database(self):
-        self.status_label.config(text="Загрузка базы предметов из pak01_dir.vpk...", fg="#1565c0")
-        self.root.update_idletasks()
-        try:
-            info = binding.load_database(self.dota_dir)
-            self.all_heroes = binding.get_heroes()
-            self.hero_field.set_items(self.all_heroes, clear_text=True)
-            self.status_label.config(text=f"Готово! Загружено героев: {info['heroes']}", fg="#2e7d32")
-            self.apply_btn.config(state="normal")
-            self._refresh_installed_listbox()
-        except Exception as err:
-            self.status_label.config(text=str(err), fg="#c62828")
-            self.apply_btn.config(state="disabled")
-            messagebox.showerror("Ошибка VPK", f"Не удалось прочитать базу предметов:\n{err}")
+    def _filter_heroes(self):
+        query = self.hero_search.get().lower()
+        names = [n for n in self.all_heroes if query in n.lower()]
+        self.hero_list.set_items([{"title": n, "meta": ""} for n in names])
+        self.hero_search.set_count(f"{len(names)}/{len(self.all_heroes)}")
 
-    def on_hero_selected(self, hero):
+    def on_hero_selected(self, item, _index=None):
         try:
-            info = binding.get_hero_info(hero)
+            info = binding.get_hero_info(item["title"])
         except Exception as err:
-            messagebox.showerror("Ошибка", str(err))
+            Modal(self.root, "Герой не открылся", [str(err)], [("Понятно", "primary", None)]).ask()
             return
-        self.current_targets = {t["label"]: t for t in info["targets"]}
-        self.all_cosmetics = [(c["label"], c) for c in info["cosmetics"]]
+        self.current_hero = item["title"]
+        self.hero_title.configure(text=self.current_hero)
+        self.current_targets = {t["id"]: t for t in info["targets"]}
+        self.all_cosmetics = {c["id"]: c for c in info["cosmetics"]}
 
-        self.target_cb["values"] = list(self.current_targets.keys())
-        if self.current_targets:
-            self.target_cb.current(0)
-        self.on_target_selected()
+        self.target_list.set_items([
+            {
+                "title": _strip_slot(t["label"].split(") ", 1)[-1]),
+                "tag": "БАЗА" if t["prefab"] == "default_item" else "СКИН",
+                "meta": t["slot"],
+                "id": t["id"],
+            }
+            for t in info["targets"]
+        ])
+        self._filter_skins()
 
-    def on_target_selected(self, event=None):
-        selected_target = self.target_cb.get()
-        cur_slot = self.current_targets[selected_target]["slot"] if selected_target in self.current_targets else ""
-        slot_cosmetics = [label for label, item in self.all_cosmetics if item["slot"] == cur_slot]
-        self.skin_field.set_items(slot_cosmetics, clear_text=True)
+    def on_target_selected(self, item, _index=None):
+        self._filter_skins(slot=self.current_targets[item["id"]]["slot"])
+
+    def on_skin_selected(self, item, _index=None):
+        pass
+
+    def _filter_skins(self, slot=None):
+        if slot is None:
+            target = self.target_list.current()
+            slot = self.current_targets[target["id"]]["slot"] if target else None
+        query = self.skin_search.get().lower()
+        items = []
+        for cid, cosmetic in self.all_cosmetics.items():
+            if slot and cosmetic["slot"] != slot:
+                continue
+            if query and query not in cosmetic["label"].lower():
+                continue
+            items.append({"title": _strip_slot(cosmetic["label"]), "meta": cosmetic["slot"], "id": cid})
+        self.skin_list.set_items(items)
+        self.skin_search.set_count(str(len(items)))
 
     def apply_skin(self):
-        t_key = self.target_cb.get()
-        s_key = self.skin_field.get()
-        if t_key not in self.current_targets or s_key not in dict(self.all_cosmetics):
-            messagebox.showwarning("Внимание", "Выбери исходный предмет и скин из списка!")
+        hero, target, skin = self.hero_list.current(), self.target_list.current(), self.skin_list.current()
+        if not (hero and target and skin):
+            self.dot.set(GOLD)
+            self._status("Выбери героя, вещь и скин", error=True)
             return
-
-        hero = self.hero_field.get()
-        target = self.current_targets[t_key]
-        source = dict(self.all_cosmetics)[s_key]
         try:
-            result = binding.apply_skin(hero, target["id"], source["id"])
+            result = binding.apply_skin(hero["title"], target["id"], skin["id"])
         except Exception as err:
-            messagebox.showerror("Ошибка", str(err))
+            Modal(self.root, "Скин не применён", [str(err)], [("Понятно", "primary", None)]).ask()
             return
-        self._refresh_installed_listbox()
-        messagebox.showinfo(
-            "Успех",
-            f"Скин «{result['title']}» установлен!\n"
-            f"Моделей: {result['models']} | {result['pcf']} | Иконок: {result['icons']} | Звуков: {result['sounds']}",
-        )
+        self._refresh_mods()
+        self.dot.set(GREEN)
+        self._status(f"Применено: {result['title']}")
+        Modal(
+            self.root, "Скин применён",
+            [result["title"],
+             f"{result['models']} моделей · {result['pcf']} pcf · "
+             f"{result['icons']} иконок · {result['sounds']} звуков"],
+            [("Хорошо", "primary", None)],
+        ).ask()
 
     def remove_selected_skin(self):
-        selection = self.installed_listbox.curselection()
-        if not selection:
-            messagebox.showwarning("Внимание", "Выдели мод в списке выше, чтобы удалить только его.")
+        mod = self.mod_list.current()
+        if not mod:
+            self._status("Сначала выбери мод справа", error=True)
             return
-        mod_title = binding.list_mods()[selection[0]]["title"]
-        if not messagebox.askyesno("Удаление мода", f"Удалить выбранный мод?\n\n{mod_title}"):
+        index = self.mod_list.selected
+        answer = Modal(
+            self.root, "Удалить мод",
+            [mod["title"], f"{mod['meta']} — остальные моды не тронем."],
+            [("Отмена", "ghost", False), ("Удалить", "danger", True)],
+        ).ask()
+        if answer is not True:
             return
         try:
-            result = binding.remove_mod(selection[0])
+            result = binding.remove_mod(index)
         except Exception as err:
-            messagebox.showerror("Ошибка", str(err))
+            Modal(self.root, "Мод не удалён", [str(err)], [("Понятно", "primary", None)]).ask()
             return
-        self._refresh_installed_listbox()
-        messagebox.showinfo("Готово", f"Удалено файлов: {result['deleted']}. Остальные моды не затронуты.")
+        self._refresh_mods()
+        self.dot.set(GREEN)
+        self._status(f"Удалено файлов: {result['deleted']}")
 
     def reset_all_skins(self):
         try:
@@ -355,20 +598,26 @@ class DotaSkinChangerApp:
             mods = []
         total = sum(m["files"] for m in mods)
         if total == 0:
-            messagebox.showinfo("Информация", "В папке dota нет установленных модов.")
+            self._status("Установленных модов нет", error=True)
             return
-        if not messagebox.askyesno("Полный сброс модов", f"Удалить ВСЕ моды и изменения (всего {total} файлов)?"):
+        answer = Modal(
+            self.root, "Сбросить все скины",
+            [f"Удалить {total} {plural_files(total)} и вернуть оригиналы."],
+            [("Отмена", "ghost", False), ("Сбросить", "danger", True)],
+        ).ask()
+        if answer is not True:
             return
         try:
             result = binding.reset_all()
         except Exception as err:
-            messagebox.showerror("Ошибка", str(err))
+            Modal(self.root, "Сброс не выполнен", [str(err)], [("Понятно", "primary", None)]).ask()
             return
-        self._refresh_installed_listbox()
-        messagebox.showinfo("Готово", f"Полная очистка завершена! Удалено файлов: {result['deleted']}.")
+        self._refresh_mods()
+        self.dot.set(GREEN)
+        self._status(f"Очищено файлов: {result['deleted']}")
 
 
 if __name__ == "__main__":
-    app_root = tk.Tk()
-    DotaSkinChangerApp(app_root)
-    app_root.mainloop()
+    root = tk.Tk()
+    DotaSkinChangerApp(root)
+    root.mainloop()
