@@ -1,0 +1,12 @@
+/target
+/dist
+/build
+/skin_source.zip
+/SkinChanger684.spec
+/.pi
+/.ignore
+/graft/
+__pycache__/
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/
