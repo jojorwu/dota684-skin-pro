@@ -15,3 +15,5 @@ __pycache__/
 /nul
 /preview/target/
 /run_ui.bat
+/targetbuild.log
+/python/settings.json

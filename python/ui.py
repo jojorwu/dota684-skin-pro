@@ -45,26 +45,28 @@ def _clear_pid():
     except OSError:
         pass
 
-# Один графитовый рамп, золото — единственный акцент, киноварь — только деструктив.
-CANVAS = "#0c0c0c"
-SURFACE = "#121315"
-RAISED = "#1c2024"
-INTERACTIVE = "#242c34"
-HOVER = "#191b1e"
-HAIRLINE = "#232529"
-
-TEXT = "#d9d9d9"
-STRONG = "#eeeeee"
-MUTED = "#aaaaaa"
-DIM = "#838282"
-FAINT = "#535252"
-
-GOLD = "#f8d300"
-GOLD_HOVER = "#e0be00"
-RED = "#c23c2a"
-RED_SOFT = "#2a1613"
-GREEN = "#92a525"
-ON_ACCENT = "#111315"
+# Тема и язык из settings.json.
+import settings as _settings
+_CFG = _settings.load()
+_t = _settings.make_t(_CFG["lang"])
+_TH = _settings.theme(_CFG["theme"])
+CANVAS = _TH["CANVAS"]
+SURFACE = _TH["SURFACE"]
+RAISED = _TH["RAISED"]
+INTERACTIVE = _TH["INTERACTIVE"]
+HOVER = _TH["HOVER"]
+HAIRLINE = _TH["HAIRLINE"]
+TEXT = _TH["TEXT"]
+STRONG = _TH["STRONG"]
+MUTED = _TH["MUTED"]
+DIM = _TH["DIM"]
+FAINT = _TH["FAINT"]
+GOLD = _TH["GOLD"]
+GOLD_HOVER = _TH["GOLD_HOVER"]
+RED = _TH["RED"]
+RED_SOFT = _TH["RED_SOFT"]
+GREEN = _TH["GREEN"]
+ON_ACCENT = _TH["ON_ACCENT"]
 
 ROW_H = 34
 PAD = 16
@@ -454,6 +456,27 @@ class DotaSkinChangerApp:
         except Exception as err:
             self._queue.put(("preview_err", str(err)))
 
+    def _open_settings(self):
+        win = tk.Toplevel(self.root)
+        win.title(_t("settings"))
+        win.configure(bg=SURFACE)
+        win.resizable(False, False)
+        tk.Label(win, text=_t("language"), bg=SURFACE, fg=STRONG, font=F_UI).grid(row=0, column=0, padx=16, pady=(16, 4), sticky="w")
+        lang_cb = tk.StringVar(value=_CFG["lang"])
+        tk.OptionMenu(win, lang_cb, "ru", "en").grid(row=0, column=1, padx=16, pady=(16, 4))
+        tk.Label(win, text=_t("theme"), bg=SURFACE, fg=STRONG, font=F_UI).grid(row=1, column=0, padx=16, pady=4, sticky="w")
+        theme_cb = tk.StringVar(value=_CFG["theme"])
+        tk.OptionMenu(win, theme_cb, "light", "dark").grid(row=1, column=1, padx=16, pady=4)
+        tk.Label(win, text=_t("restart_note"), bg=SURFACE, fg=FAINT, font=F_SMALL).grid(row=2, column=0, columnspan=2, padx=16, pady=(4, 0))
+
+        def ok():
+            _settings.save({"lang": lang_cb.get(), "theme": theme_cb.get()})
+            win.destroy()
+            # Перезапускаем процесс, чтобы тема/язык применились сразу.
+            os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)])
+
+        tk.Button(win, text=_t("ok"), command=ok, bg=GOLD, fg=ON_ACCENT).grid(row=3, column=1, padx=16, pady=12, sticky="e")
+
     def _open_3d(self):
         """Интерактивное 3D-окно текущего героя (вращение мышью, колесо — зум)."""
         if not os.path.exists(PREVIEW_EXE):
@@ -501,9 +524,8 @@ class DotaSkinChangerApp:
         header.pack_propagate(False)
         tk.Label(header, text="◆", bg=SURFACE, fg=GOLD, font=("Georgia", 13)).pack(side="left", padx=(PAD, 8))
         tk.Label(header, text="Dota 6.84 SkinChanger", bg=SURFACE, fg=STRONG, font=F_TITLE).pack(side="left")
-        tk.Label(header, text="DotaClassic", bg=SURFACE, fg=DIM, font=F_SMALL).pack(side="left", padx=(10, 0))
 
-        self.path_button = Button(header, "Папка клиента", kind="ghost", command=self.choose_dota_dir)
+        self.path_button = Button(header, _t("client_dir"), kind="ghost", command=self.choose_dota_dir)
         self.path_button.pack(side="right", padx=PAD)
         self.path_label = tk.Label(header, text=self.dota_dir, bg=SURFACE, fg=FAINT, font=F_MONO)
         self.path_label.pack(side="right", padx=(0, 12))
@@ -516,10 +538,10 @@ class DotaSkinChangerApp:
         left = tk.Frame(body, bg=CANVAS, width=300)
         left.pack(side="left", fill="y")
         left.pack_propagate(False)
-        tk.Label(left, text="Герой", bg=CANVAS, fg=MUTED, font=F_UI).pack(anchor="w", padx=PAD, pady=(16, 8))
-        self.hero_search = SearchField(left, "Поиск героя", on_change=self._filter_heroes)
+        tk.Label(left, text=_t("hero"), bg=CANVAS, fg=MUTED, font=F_UI).pack(anchor="w", padx=PAD, pady=(16, 8))
+        self.hero_search = SearchField(left, _t("hero_search"), on_change=self._filter_heroes)
         self.hero_search.pack(fill="x", padx=PAD)
-        self.hero_list = RowList(left, on_pick=self.on_hero_selected, empty_text="Героев нет")
+        self.hero_list = RowList(left, on_pick=self.on_hero_selected, empty_text=_t("no_heroes"))
         self.hero_list.pack(fill="both", expand=True, pady=(12, 0))
 
         tk.Frame(body, bg=HAIRLINE, width=1).pack(side="left", fill="y")
@@ -528,24 +550,24 @@ class DotaSkinChangerApp:
         center.pack(side="left", fill="both", expand=True)
         head = tk.Frame(center, bg=CANVAS)
         head.pack(fill="x", padx=PAD, pady=(16, 14))
-        self.hero_title = tk.Label(head, text="Выбери героя", bg=CANVAS, fg=STRONG, font=F_DISPLAY, anchor="w")
+        self.hero_title = tk.Label(head, text=_t("select_hero"), bg=CANVAS, fg=STRONG, font=F_DISPLAY, anchor="w")
         self.hero_title.pack(anchor="w")
         self.meta_label = tk.Label(head, text="База не загружена", bg=CANVAS, fg=DIM, font=F_SMALL, anchor="w")
         self.meta_label.pack(anchor="w", pady=(2, 0))
 
-        tk.Label(center, text="Заменяем", bg=CANVAS, fg=MUTED, font=F_UI).pack(anchor="w", padx=PAD)
-        self.target_list = RowList(center, on_pick=self.on_target_selected, empty_text="Выбери героя слева")
+        tk.Label(center, text=_t("replace"), bg=CANVAS, fg=MUTED, font=F_UI).pack(anchor="w", padx=PAD)
+        self.target_list = RowList(center, on_pick=self.on_target_selected, empty_text=_t("select_hero_left"))
         self.target_list.pack(fill="both", expand=True, pady=(8, 16))
 
         tk.Frame(center, bg=HAIRLINE, height=1).pack(fill="x", padx=PAD)
 
         skin_head = tk.Frame(center, bg=CANVAS)
         skin_head.pack(fill="x", padx=PAD, pady=(14, 8))
-        tk.Label(skin_head, text="Скин", bg=CANVAS, fg=MUTED, font=F_UI).pack(side="left")
-        self.skin_search = SearchField(skin_head, "Поиск скина", on_change=self._filter_skins)
+        tk.Label(skin_head, text=_t("skin"), bg=CANVAS, fg=MUTED, font=F_UI).pack(side="left")
+        self.skin_search = SearchField(skin_head, _t("skin_search"), on_change=self._filter_skins)
         self.skin_search.pack(side="right", fill="x", expand=True, padx=(16, 0))
 
-        self.skin_list = RowList(center, on_pick=self.on_skin_selected, empty_text="Сначала выбери вещь")
+        self.skin_list = RowList(center, on_pick=self.on_skin_selected, empty_text=_t("select_item_first"))
         self.skin_list.pack(fill="both", expand=True)
 
         right = tk.Frame(body, bg=SURFACE, width=330)
@@ -560,21 +582,22 @@ class DotaSkinChangerApp:
         self.preview_img = None
         self._preview_cache = {}
         self._preview_gen = 0
-        self._stage_text("3D-предпросмотр\nвыбери героя")
+        self._stage_text(_t("pick_hero_preview"))
 
         mods_head = tk.Frame(right, bg=SURFACE)
         mods_head.pack(fill="x", padx=16, pady=(20, 8))
-        tk.Label(mods_head, text="Установленные моды", bg=SURFACE, fg=MUTED, font=F_UI).pack(side="left")
+        tk.Label(mods_head, text=_t("installed_mods"), bg=SURFACE, fg=MUTED, font=F_UI).pack(side="left")
         self.mods_meta = tk.Label(mods_head, text="", bg=SURFACE, fg=FAINT, font=F_MONO)
         self.mods_meta.pack(side="right")
-        self.mod_list = RowList(right, on_pick=lambda item, i: None, empty_text="Модов нет")
+        self.mod_list = RowList(right, on_pick=lambda item, i: None, empty_text=_t("no_mods"))
         self.mod_list.pack(fill="both", expand=True, pady=(0, 12))
 
         actions = tk.Frame(right, bg=SURFACE)
         actions.pack(fill="x", padx=16, pady=(0, 16))
         Button(actions, "Удалить выбранный", kind="danger", command=self.remove_selected_skin).pack(fill="x", pady=(0, 8))
-        Button(actions, "3D-окно (вращение)", kind="ghost", command=self._open_3d).pack(fill="x", pady=(0, 8))
-        Button(actions, "Сбросить все скины", kind="danger", command=self.reset_all_skins).pack(fill="x")
+        Button(actions, _t("open_3d"), kind="ghost", command=self._open_3d).pack(fill="x", pady=(0, 8))
+        Button(actions, _t("settings"), kind="ghost", command=self._open_settings).pack(fill="x", pady=(0, 8))
+        Button(actions, _t("reset_all"), kind="danger", command=self.reset_all_skins).pack(fill="x")
 
         tk.Frame(self.root, bg=HAIRLINE, height=1).pack(fill="x")
         footer = tk.Frame(self.root, bg=SURFACE, height=52)
@@ -582,10 +605,10 @@ class DotaSkinChangerApp:
         footer.pack_propagate(False)
         self.dot = StatusDot(footer, DIM)
         self.dot.pack(side="left", padx=(PAD, 8))
-        self.status_label = tk.Label(footer, text="Готов", bg=SURFACE, fg=MUTED, font=F_SMALL)
+        self.status_label = tk.Label(footer, text=_t("ready"), bg=SURFACE, fg=MUTED, font=F_SMALL)
         self.status_label.pack(side="left")
-        tk.Label(footer, text="Enter — применить", bg=SURFACE, fg=FAINT, font=F_MONO).pack(side="right", padx=(0, 12))
-        self.apply_button = Button(footer, "Применить скин", kind="primary", command=self.apply_skin)
+        tk.Label(footer, text=_t("enter_apply"), bg=SURFACE, fg=FAINT, font=F_MONO).pack(side="right", padx=(0, 12))
+        self.apply_button = Button(footer, _t("apply"), kind="primary", command=self.apply_skin)
         self.apply_button.pack(side="right", padx=(0, PAD))
 
         self.root.bind("<Return>", lambda e: self.apply_skin())

@@ -15,6 +15,7 @@ use eframe::glow::{self, HasContext};
 mod anim;
 mod mdl;
 mod vpk;
+mod vmt;
 mod vtf;
 
 use anim::M34;
@@ -28,7 +29,7 @@ struct Args {
     out: PathBuf,
     size: u32,
     interactive: bool,
-    solo: bool,
+    full: bool,
 }
 
 fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -38,7 +39,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         out: PathBuf::from("preview.png"),
         size: 512,
         interactive: false,
-        solo: false,
+        full: false,
     };
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -49,7 +50,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 a.size = it.next().ok_or("--size <px>")?.parse().map_err(|_| "--size число")?
             }
             "--interactive" => a.interactive = true,
-            "--solo" => a.solo = true,
+            "--full" => a.full = true,
             "--list" => {
                 let p = it.next().ok_or("--list <префикс>")?;
                 let a2 = Assets::open(&a.dota).map_err(|e| e.to_string())?;
@@ -245,9 +246,23 @@ fn white_tex(gl: &glow::Context) -> glow::Texture {
         t
     }
 }
+fn resolve_vtf(assets: &Assets, name: &str) -> Option<Vec<u8>> {
+    if let Some(d) = assets.read(&format!("materials/{name}.vtf")) {
+        return Some(d);
+    }
+    let vmt = assets.read(&format!("materials/{name}.vmt"))?;
+    let v = vmt::parse(&String::from_utf8_lossy(&vmt))?;
+    let bt = v.keys.get("$basetexture")?;
+    let p = bt.trim().trim_matches('"');
+    let p = p.strip_prefix("materials/").unwrap_or(p);
+    assets
+        .read(&format!("materials/{p}.vtf"))
+        .or_else(|| assets.read(&format!("{p}.vtf")))
+}
 fn load_texture(gl: &glow::Context, assets: &Assets, name: &str) -> Option<glow::Texture> {
-    let data = assets.read(&format!("materials/{name}.vtf"));
-    data.and_then(|d| vtf::parse(&d).ok()).and_then(|t| upload(gl, &t).ok())
+    resolve_vtf(assets, name)
+        .and_then(|d| vtf::parse(&d).ok())
+        .and_then(|t| upload(gl, &t).ok())
 }
 
 // ------------------------------------------------------------------ сборка героя
@@ -274,13 +289,13 @@ fn read3(assets: &Assets, stem: &str) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), Str
 }
 
 /// Собирает героя: тело + соседние модели, склеенные по костям в rest-позе.
-fn build_hero(assets: &Assets, body_path: &str, solo: bool) -> Result<Hero, String> {
+fn build_hero(assets: &Assets, body_path: &str, full: bool) -> Result<Hero, String> {
     let body_stem = body_path.strip_suffix(".mdl").unwrap_or(body_path);
     let (bm, bv, bx) = read3(assets, body_stem)?;
     let body = mdl::load(&bm, &bv, &bx, 0, 0).map_err(|e| e.to_string())?;
     let body_sk = anim::Skeleton::parse(&bm).map_err(|e| e.to_string())?;
     let body_world = body_sk.world(&body_sk.rest());
-    let yup = mdl::y_up(&body);
+    let mut yup = mdl::y_up(&body);
 
     // Соседние .mdl в папке героя (оружие/волосы/броня) — кроме тела.
     let folder = match body_stem.rfind('/') {
@@ -289,7 +304,7 @@ fn build_hero(assets: &Assets, body_path: &str, solo: bool) -> Result<Hero, Stri
     };
     let mut parts: Vec<(String, bool)> = vec![(body_stem.to_string(), true)];
     for p in assets.list(folder, ".mdl") {
-        if !solo && p != format!("{body_stem}.mdl") {
+        if full && p != format!("{body_stem}.mdl") {
             parts.push((p.strip_suffix(".mdl").unwrap_or(&p).to_string(), false));
         }
     }
@@ -369,10 +384,6 @@ fn build_hero(assets: &Assets, body_path: &str, solo: bool) -> Result<Hero, Stri
                     n = apply_rot(m, vt.normal);
                 }
                 n = v3norm(n);
-                if yup {
-                    p = rot_zup(p);
-                    n = rot_zup(n);
-                }
                 if is_body {
                     for k in 0..3 {
                         blo[k] = blo[k].min(p[k]);
@@ -394,9 +405,31 @@ fn build_hero(assets: &Assets, body_path: &str, solo: bool) -> Result<Hero, Stri
     if hero.indices.is_empty() {
         return Err("в герое нет геометрии".into());
     }
-    // Кадр строим по телу, чтобы крепления не сбивали центровку.
-    hero.center = [(blo[0] + bhi[0]) / 2.0, (blo[1] + bhi[1]) / 2.0, (blo[2] + bhi[2]) / 2.0];
-    let ext = [bhi[0] - blo[0], bhi[1] - blo[1], bhi[2] - blo[2]];
+    // Авто-ориентация: выбираем поворот, при котором герой выше по Z.
+    let ry = bhi[1] - blo[1];
+    let rz = bhi[2] - blo[2];
+    if yup && ry < rz {
+        yup = false;
+    } else if !yup && ry >= rz {
+        yup = true;
+    }
+    if yup {
+        for vt in hero.verts.iter_mut() {
+            let (p, n) = (rot_zup([vt[0], vt[1], vt[2]]), rot_zup([vt[3], vt[4], vt[5]]));
+            vt[0] = p[0]; vt[1] = p[1]; vt[2] = p[2];
+            vt[3] = n[0]; vt[4] = n[1]; vt[5] = n[2];
+        }
+    }
+    let mut lo = [f32::MAX; 3];
+    let mut hi = [f32::MIN; 3];
+    for vt in &hero.verts {
+        for k in 0..3 {
+            lo[k] = lo[k].min(vt[k]);
+            hi[k] = hi[k].max(vt[k]);
+        }
+    }
+    hero.center = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
+    let ext = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
     hero.radius = (ext[0].max(ext[1]).max(ext[2]) / 2.0).max(1.0);
     eprintln!("[dbg] verts={} draws={} center={:?} radius={}", hero.verts.len(), hero.draws.len(), hero.center, hero.radius);
     Ok(hero)
@@ -489,9 +522,6 @@ fn paint(g: &Gl, gl: &glow::Context, yaw: f32, pitch: f32, zoom: f32) {
         gl.uniform_matrix_4_f32_slice(Some(&g.u_vp), false, &mvp);
         gl.uniform_1_i32(Some(&g.u_tex), 0);
         gl.active_texture(glow::TEXTURE0);
-        gl.enable(glow::CULL_FACE);
-        gl.front_face(glow::CW);
-        gl.cull_face(glow::BACK);
         gl.bind_vertex_array(Some(g.vao));
         for &(first, count, tex) in &g.draws {
             match tex {
@@ -507,7 +537,6 @@ fn paint(g: &Gl, gl: &glow::Context, yaw: f32, pitch: f32, zoom: f32) {
             gl.draw_elements(glow::TRIANGLES, count, glow::UNSIGNED_INT, first);
         }
         gl.bind_vertex_array(None);
-        gl.disable(glow::CULL_FACE);
     }
 }
 
@@ -517,7 +546,7 @@ struct Ctx {
     gl: Option<Gl>,
     body: String,
     assets: Assets,
-    solo: bool,
+    full: bool,
 }
 
 struct PreviewApp {
@@ -533,8 +562,18 @@ struct PreviewApp {
 impl eframe::App for PreviewApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let rect = ui.max_rect();
+        ui.horizontal(|ui| {
+            if ui.button("−").clicked() {
+                self.zoom = (self.zoom * 1.25).min(40.0);
+            }
+            if ui.button("+").clicked() {
+                self.zoom = (self.zoom * 0.8).max(0.6);
+            }
+            ui.label(format!("zoom {:.1}", self.zoom));
+        });
+        let orbit = egui::Rect::from_min_max(egui::pos2(rect.min.x, ui.cursor().min.y), rect.max);
         if self.interactive {
-            let resp = ui.interact(rect, egui::Id::new("orbit"), egui::Sense::drag());
+            let resp = ui.interact(orbit, egui::Id::new("orbit"), egui::Sense::drag());
             if resp.dragged() {
                 let d = resp.drag_delta();
                 self.yaw += d.x * 0.01;
@@ -549,11 +588,11 @@ impl eframe::App for PreviewApp {
         let ctx = self.ctx.clone();
         let (yaw, pitch, zoom) = (self.yaw, self.pitch, self.zoom);
         ui.painter().add(egui::PaintCallback {
-            rect,
+            rect: orbit,
             callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_info, p| {
                 let mut c = ctx.lock().unwrap();
                 if c.gl.is_none() {
-                    match build_gl(p.gl(), &c.assets, &c.body, c.solo) {
+                    match build_gl(p.gl(), &c.assets, &c.body, c.full) {
                         Ok(g) => c.gl = Some(g),
                         Err(e) => eprintln!("[preview] build_gl: {e}"),
                     }
@@ -608,8 +647,8 @@ fn main() {
     let interactive = args.interactive;
     let out = args.out.clone();
     let body = args.model.clone();
-    let solo = args.solo;
-    let ctx = Arc::new(Mutex::new(Ctx { gl: None, body, assets, solo }));
+    let full = args.full;
+    let ctx = Arc::new(Mutex::new(Ctx { gl: None, body, assets, full }));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(egui::vec2(size as f32, size as f32))
@@ -629,9 +668,9 @@ fn main() {
             interactive,
             out: out.clone(),
             frame: 0,
-            yaw: 0.9,
+            yaw: std::f32::consts::PI + 0.9,
             pitch: 0.25,
-            zoom: 2.6,
+            zoom: 3.2,
         }))),
     );
     if let Err(e) = res {
