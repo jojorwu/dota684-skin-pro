@@ -3,7 +3,7 @@ import json
 import os
 import sys
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import messagebox, filedialog
 
 import binding
 
@@ -222,9 +222,8 @@ class DotaSkinChangerApp:
 
         tk.Label(self.root, text="2. Что заменяем (базовая вещь героя или надетый скин):",
                  font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=16)
-        self.target_cb = ttk.Combobox(self.root, state="readonly", width=80)
-        self.target_cb.pack(**pad)
-        self.target_cb.bind("<<ComboboxSelected>>", self.on_target_selected)
+        self.target_field = AutocompleteField(self.root, on_select_callback=self.on_target_selected)
+        self.target_field.pack(**pad)
 
         tk.Label(self.root, text="3. На какой скин заменить:", font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=16)
         self.skin_field = AutocompleteField(self.root)
@@ -299,19 +298,23 @@ class DotaSkinChangerApp:
         self.current_targets = {t["label"]: t for t in info["targets"]}
         self.all_cosmetics = [(c["label"], c) for c in info["cosmetics"]]
 
-        self.target_cb["values"] = list(self.current_targets.keys())
+        self.target_field.set_items(list(self.current_targets.keys()), clear_text=True)
         if self.current_targets:
-            self.target_cb.current(0)
-        self.on_target_selected()
+            first_target = next(iter(self.current_targets))
+            self.target_field.set(first_target)
+            self.on_target_selected(first_target)
+        else:
+            self.on_target_selected("")
 
-    def on_target_selected(self, event=None):
-        selected_target = self.target_cb.get()
+    def on_target_selected(self, selected_target=None):
+        if selected_target is None:
+            selected_target = self.target_field.get()
         cur_slot = self.current_targets[selected_target]["slot"] if selected_target in self.current_targets else ""
         slot_cosmetics = [label for label, item in self.all_cosmetics if item["slot"] == cur_slot]
         self.skin_field.set_items(slot_cosmetics, clear_text=True)
 
     def apply_skin(self):
-        t_key = self.target_cb.get()
+        t_key = self.target_field.get()
         s_key = self.skin_field.get()
         if t_key not in self.current_targets or s_key not in dict(self.all_cosmetics):
             messagebox.showwarning("Внимание", "Выбери исходный предмет и скин из списка!")
