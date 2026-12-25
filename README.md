@@ -21,7 +21,7 @@
 
 ## Сборка (разработчику)
 
-Нужны: **Rust** (rustup) и **Python 3.10+**.
+Нужны: **Rust** (rustup) и **Python 3.14**. Ядро собрано на PyO3 0.30 (сборка `.pyd` привязана к Python 3.14).
 
 ```
 build.bat               — cargo build --release + копирование .pyd
