@@ -71,6 +71,37 @@ pub fn get_hero_info(hero: &str) -> Result<Value, String> {
     })
 }
 
+/// Какую .mdl рендерить в 3D-превью: тело скина (base_mod) либо базовое тело героя.
+/// Путь разрешается в preview.exe отдельно (сначала россыпь в папке dota, потом VPK).
+pub fn get_preview(hero: &str, source_id: &str) -> Result<Value, String> {
+    with_state(|s| {
+        let hd = s.db.heroes.get(hero).ok_or_else(|| format!("герой не найден: {hero}"))?;
+        let raw = hd
+            .targets
+            .first()
+            .map(|t| t.raw_hero.clone())
+            .or_else(|| hd.cosmetics.first().map(|c| c.raw_hero.clone()))
+            .ok_or_else(|| "у героя нет ни целей, ни скинов".to_string())?;
+        let mut model = String::new();
+        if !source_id.is_empty() {
+            if let Some(src) = hd.cosmetics.iter().find(|c| c.id == source_id) {
+                if !src.base_mod.is_empty() {
+                    model = src.base_mod.clone();
+                }
+            }
+        }
+        if model.is_empty() {
+            model = s
+                .db
+                .hero_body_models
+                .get(&raw)
+                .cloned()
+                .unwrap_or_else(|| format!("models/heroes/{raw}/{raw}.mdl"));
+        }
+        Ok(json!({"model": model, "hero": raw}))
+    })
+}
+
 // ---------- логика apply ----------
 
 fn copy_model_files(s: &mut State, src_mdl: &str, dst_mdl: &str, created: &mut Vec<String>) -> Result<usize, String> {

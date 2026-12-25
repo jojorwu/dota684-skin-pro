@@ -12,3 +12,6 @@ __pycache__/
 /graft/
 /ui_run.log
 /.pdd-kit/
+/nul
+/preview/target/
+/run_ui.bat

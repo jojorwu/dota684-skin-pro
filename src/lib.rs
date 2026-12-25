@@ -31,6 +31,11 @@ fn get_hero_info(hero: &str) -> PyResult<String> {
 }
 
 #[pyfunction]
+fn get_preview(hero: &str, source_id: &str) -> PyResult<String> {
+    serde_json::to_string(&api::get_preview(hero, source_id).map_err(err)?).map_err(err)
+}
+
+#[pyfunction]
 fn apply_skin(hero: &str, target_id: &str, source_id: &str) -> PyResult<String> {
     serde_json::to_string(&api::apply_skin(hero, target_id, source_id).map_err(err)?).map_err(err)
 }
@@ -55,6 +60,7 @@ fn dota_core(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(load_database, m)?)?;
     m.add_function(wrap_pyfunction!(get_heroes, m)?)?;
     m.add_function(wrap_pyfunction!(get_hero_info, m)?)?;
+    m.add_function(wrap_pyfunction!(get_preview, m)?)?;
     m.add_function(wrap_pyfunction!(apply_skin, m)?)?;
     m.add_function(wrap_pyfunction!(list_mods, m)?)?;
     m.add_function(wrap_pyfunction!(remove_mod, m)?)?;

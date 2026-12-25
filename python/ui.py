@@ -5,19 +5,45 @@
 """
 import os
 import queue
+import subprocess
 import sys
+import tempfile
 import threading
 import tkinter as tk
 from tkinter import filedialog
 
+from PIL import Image, ImageTk
+
 import binding
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PREVIEW_EXE = os.path.join(ROOT, "target", "release", "preview.exe")
 
 if getattr(sys, "frozen", False):
     CFG_FILE = os.path.join(os.path.dirname(sys.executable), "dota_path.txt")
 else:
     CFG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dota_path.txt")
 
+# PID-файл: чтобы stop.py убивал ровно этот процесс, а не все python-процессы.
+PID_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ui.pid")
+
 DEFAULT_DOTA_DIR = r"D:\Dota 6.84\dota"
+
+
+def _write_pid():
+    try:
+        with open(PID_FILE, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+    except OSError:
+        pass
+
+
+def _clear_pid():
+    try:
+        if os.path.exists(PID_FILE):
+            os.remove(PID_FILE)
+    except OSError:
+        pass
 
 # Один графитовый рамп, золото — единственный акцент, киноварь — только деструктив.
 CANVAS = "#0c0c0c"
@@ -350,6 +376,12 @@ class DotaSkinChangerApp:
                 kind, payload = self._queue.get_nowait()
                 if kind == "loaded":
                     self._on_loaded(payload)
+                elif kind == "preview":
+                    self._on_preview(payload)
+                elif kind == "preview_missing":
+                    self._stage_text("preview.exe не собран\nзапусти build.bat")
+                elif kind == "preview_err":
+                    self._stage_text(str(payload))
                 else:
                     self._on_error(payload)
         except queue.Empty:
@@ -382,6 +414,84 @@ class DotaSkinChangerApp:
         )
         total = sum(m["files"] for m in mods)
         self.mods_meta.configure(text=f"{len(mods)} · {total} {plural_files(total)}" if mods else "пусто")
+
+    # ---------- 3D-превью ----------
+
+    def _stage_text(self, text):
+        self.stage.delete("all")
+        w = int(self.stage.winfo_width()) or 296
+        h = int(self.stage.winfo_height()) or 240
+        self.stage.create_text(w / 2, h / 2, text=text, fill=FAINT, font=F_UI, anchor="center", justify="center")
+
+    def _request_preview(self, hero, source_id):
+        key = (hero, source_id)
+        cached = self._preview_cache.get(key)
+        if cached and os.path.exists(cached):
+            self._show_preview_png(cached, key)
+            return
+        self._preview_gen += 1
+        gen = self._preview_gen
+        self._stage_text("рендер…")
+        if not os.path.exists(PREVIEW_EXE):
+            self._queue.put(("preview_missing", None))
+            return
+        threading.Thread(target=self._worker_preview, args=(gen, key, hero, source_id), daemon=True).start()
+
+    def _worker_preview(self, gen, key, hero, source_id):
+        try:
+            info = binding.get_preview(hero, source_id)
+            model = info["model"]
+            out = os.path.join(tempfile.gettempdir(), f"skin_preview_{abs(hash(key))}.png")
+            subprocess.run(
+                [PREVIEW_EXE, "--dota", self.dota_dir, "--model", model, "--out", out, "--size", "240"],
+                capture_output=True, timeout=60,
+            )
+            if os.path.exists(out) and os.path.getsize(out) > 0:
+                self._preview_cache[key] = out
+                self._queue.put(("preview", (gen, key, out)))
+            else:
+                self._queue.put(("preview_err", f"превью не отрисовалось: {model}"))
+        except Exception as err:
+            self._queue.put(("preview_err", str(err)))
+
+    def _open_3d(self):
+        """Интерактивное 3D-окно текущего героя (вращение мышью, колесо — зум)."""
+        if not os.path.exists(PREVIEW_EXE):
+            messagebox.showwarning("3D", "Нет preview.exe — выполни build.bat")
+            return
+        hero = getattr(self, "current_hero", "")
+        if not hero:
+            messagebox.showinfo("3D", "Сначала выбери героя")
+            return
+        try:
+            model = binding.get_preview(hero, "")["model"]
+        except Exception as err:
+            messagebox.showerror("3D", str(err))
+            return
+        try:
+            subprocess.Popen([PREVIEW_EXE, "--dota", self.dota_dir, "--model", model,
+                              "--size", "460", "--interactive"])
+        except OSError as err:
+            messagebox.showerror("3D", str(err))
+
+    def _on_preview(self, payload):
+        gen, key, out = payload
+        if gen != self._preview_gen:
+            return  # устаревший рендер
+        self._show_preview_png(out, key)
+
+    def _show_preview_png(self, out, key):
+        try:
+            im = Image.open(out).convert("RGBA")
+        except Exception:
+            self._stage_text("превью не загрузилось")
+            return
+        w = int(self.stage.winfo_width()) or 296
+        h = int(self.stage.winfo_height()) or 240
+        im = im.resize((min(w, im.width), min(h, im.height)), Image.LANCZOS)
+        self.preview_img = ImageTk.PhotoImage(im)
+        self.stage.delete("all")
+        self.stage.create_image(w / 2, h / 2, image=self.preview_img, anchor="center")
 
     # ---------- сборка интерфейса ----------
 
@@ -445,10 +555,12 @@ class DotaSkinChangerApp:
 
         preview = tk.Frame(right, bg=SURFACE)
         preview.pack(fill="x", padx=16, pady=(16, 0))
-        stage = tk.Canvas(preview, bg=CANVAS, height=168, highlightthickness=1, highlightbackground=HAIRLINE, bd=0)
-        stage.pack(fill="x")
-        stage.create_text(165, 74, text="3D-предпросмотр", fill=FAINT, font=F_UI, anchor="center")
-        stage.create_text(165, 94, text="место под будущую версию", fill=FAINT, font=F_MONO, anchor="center")
+        self.stage = tk.Canvas(preview, bg=CANVAS, height=240, highlightthickness=1, highlightbackground=HAIRLINE, bd=0)
+        self.stage.pack(fill="x")
+        self.preview_img = None
+        self._preview_cache = {}
+        self._preview_gen = 0
+        self._stage_text("3D-предпросмотр\nвыбери героя")
 
         mods_head = tk.Frame(right, bg=SURFACE)
         mods_head.pack(fill="x", padx=16, pady=(20, 8))
@@ -461,6 +573,7 @@ class DotaSkinChangerApp:
         actions = tk.Frame(right, bg=SURFACE)
         actions.pack(fill="x", padx=16, pady=(0, 16))
         Button(actions, "Удалить выбранный", kind="danger", command=self.remove_selected_skin).pack(fill="x", pady=(0, 8))
+        Button(actions, "3D-окно (вращение)", kind="ghost", command=self._open_3d).pack(fill="x", pady=(0, 8))
         Button(actions, "Сбросить все скины", kind="danger", command=self.reset_all_skins).pack(fill="x")
 
         tk.Frame(self.root, bg=HAIRLINE, height=1).pack(fill="x")
@@ -514,6 +627,7 @@ class DotaSkinChangerApp:
         self.hero_title.configure(text=self.current_hero)
         self.current_targets = {t["id"]: t for t in info["targets"]}
         self.all_cosmetics = {c["id"]: c for c in info["cosmetics"]}
+        self._request_preview(item["title"], "")
 
         self.target_list.set_items([
             {
@@ -530,7 +644,8 @@ class DotaSkinChangerApp:
         self._filter_skins(slot=self.current_targets[item["id"]]["slot"])
 
     def on_skin_selected(self, item, _index=None):
-        pass
+        if self.current_hero:
+            self._request_preview(self.current_hero, item["id"])
 
     def _filter_skins(self, slot=None):
         if slot is None:
@@ -561,6 +676,9 @@ class DotaSkinChangerApp:
         self._refresh_mods()
         self.dot.set(GREEN)
         self._status(f"Применено: {result['title']}")
+        self._preview_cache.clear()
+        if self.current_hero:
+            self._request_preview(self.current_hero, "")
         Modal(
             self.root, "Скин применён",
             [result["title"],
@@ -615,9 +733,16 @@ class DotaSkinChangerApp:
         self._refresh_mods()
         self.dot.set(GREEN)
         self._status(f"Очищено файлов: {result['deleted']}")
+        self._preview_cache.clear()
+        if self.current_hero:
+            self._request_preview(self.current_hero, "")
 
 
 if __name__ == "__main__":
+    _write_pid()
     root = tk.Tk()
     DotaSkinChangerApp(root)
-    root.mainloop()
+    try:
+        root.mainloop()
+    finally:
+        _clear_pid()
