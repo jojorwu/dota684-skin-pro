@@ -18,3 +18,7 @@ __pycache__/
 /targetbuild.log
 /python/settings.json
 .ui.pid
+/tools/re/
+/python/.dyn.pid
+/python/dyn_dump.log
+/injector/target/

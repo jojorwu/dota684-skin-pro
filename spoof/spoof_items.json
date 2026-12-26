@@ -1,0 +1,4 @@
+{
+  "items": [],
+  "_comment": "item_id для подмены инвентаря (заполняется после RE client.dll/server.dll, этап 3b)"
+}

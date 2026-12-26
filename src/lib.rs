@@ -5,7 +5,9 @@ use pyo3::prelude::*;
 use pyo3::types::PyModule;
 
 mod api;
+mod apply;
 mod database;
+mod mods;
 mod patch;
 mod registry;
 mod vdf;
