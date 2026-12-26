@@ -17,3 +17,4 @@ __pycache__/
 /run_ui.bat
 /targetbuild.log
 /python/settings.json
+.ui.pid
