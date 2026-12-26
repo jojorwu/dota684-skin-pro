@@ -30,6 +30,8 @@ struct Args {
     size: u32,
     interactive: bool,
     full: bool,
+    parts: Vec<String>,
+    exclude: Vec<String>,
 }
 
 fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -40,11 +42,15 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         size: 512,
         interactive: false,
         full: false,
+        parts: Vec::new(),
+        exclude: Vec::new(),
     };
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--dota" => a.dota = it.next().ok_or("--dota <папка>")?.into(),
             "--model" => a.model = it.next().ok_or("--model <путь.mdl>")?.into(),
+            "--part" => a.parts.push(it.next().ok_or("--part <путь.mdl>")?),
+            "--exclude" => a.exclude.push(it.next().ok_or("--exclude <путь.mdl>")?),
             "--out" => a.out = it.next().ok_or("--out <png>")?.into(),
             "--size" => {
                 a.size = it.next().ok_or("--size <px>")?.parse().map_err(|_| "--size число")?
@@ -150,26 +156,53 @@ layout(location = 1) in vec3 a_nrm;
 layout(location = 2) in vec2 a_uv;
 out vec3 v_nrm;
 out vec2 v_uv;
+out vec3 v_pos;
 void main() {
     v_nrm = a_nrm;
     v_uv = a_uv;
+    v_pos = a_pos;
     gl_Position = u_vp * vec4(a_pos, 1.0);
 }"#;
 
 const FS: &str = r#"#version 330 core
 uniform sampler2D u_tex;
 uniform float u_has;
+uniform float u_alpha;
+uniform vec3 u_cam;
 in vec3 v_nrm;
+in vec2 v_uv;
+in vec3 v_pos;
+out vec4 o_color;
+void main() {
+    vec4 c = u_has > 0.5 ? texture(u_tex, v_uv) : vec4(0.68, 0.69, 0.72, 1.0);
+    if (u_alpha > 0.5 && c.a < 0.4) discard;
+    vec3 n = normalize(v_nrm);
+    vec3 V = normalize(u_cam - v_pos);
+    if (!gl_FrontFacing) n = -n;
+    vec3 key = normalize(vec3(0.35, -0.45, 0.82));
+    float ndl = clamp(dot(n, key) * 0.5 + 0.5, 0.0, 1.0);
+    float rim = pow(clamp(1.0 - abs(n.z), 0.0, 1.0), 2.0) * 0.35;
+    vec3 col = c.rgb * (0.32 + 0.82 * ndl) + vec3(0.72, 0.76, 0.84) * rim * (0.2 + 0.6 * ndl);
+    o_color = vec4(clamp(col, 0.0, 1.0), 1.0);
+}"#;
+
+const BG_VS: &str = r#"#version 330 core
+out vec2 v_uv;
+void main() {
+    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    v_uv = p;
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}"#;
+
+const BG_FS: &str = r#"#version 330 core
 in vec2 v_uv;
 out vec4 o_color;
 void main() {
-    vec4 c = u_has > 0.5 ? texture(u_tex, v_uv) : vec4(0.75, 0.75, 0.78, 1.0);
-    if (c.a < 0.35) discard;
-    vec3 n = normalize(v_nrm);
-    vec3 L = normalize(vec3(0.35, 0.45, 0.85));
-    float diff = clamp(dot(n, L) * 0.5 + 0.5, 0.0, 1.0);
-    vec3 col = c.rgb * (0.32 + 0.78 * diff);
-    o_color = vec4(col, 1.0);
+    vec2 q = (v_uv * 2.0 - 1.0) * vec2(0.9, 1.0);
+    float t = smoothstep(0.05, 1.25, length(q));
+    vec3 center = vec3(0.105, 0.115, 0.135);
+    vec3 edge = vec3(0.048, 0.051, 0.060);
+    o_color = vec4(mix(center, edge, t), 1.0);
 }"#;
 
 fn shader(gl: &glow::Context, kind: u32, src: &str) -> Result<glow::Shader, String> {
@@ -246,23 +279,68 @@ fn white_tex(gl: &glow::Context) -> glow::Texture {
         t
     }
 }
-fn resolve_vtf(assets: &Assets, name: &str) -> Option<Vec<u8>> {
-    if let Some(d) = assets.read(&format!("materials/{name}.vtf")) {
-        return Some(d);
-    }
-    let vmt = assets.read(&format!("materials/{name}.vmt"))?;
-    let v = vmt::parse(&String::from_utf8_lossy(&vmt))?;
-    let bt = v.keys.get("$basetexture")?;
-    let p = bt.trim().trim_matches('"');
-    let p = p.strip_prefix("materials/").unwrap_or(p);
-    assets
-        .read(&format!("materials/{p}.vtf"))
-        .or_else(|| assets.read(&format!("{p}.vtf")))
+struct Material {
+    data: Vec<u8>,
+    alpha_test: bool,
 }
-fn load_texture(gl: &glow::Context, assets: &Assets, name: &str) -> Option<glow::Texture> {
-    resolve_vtf(assets, name)
-        .and_then(|d| vtf::parse(&d).ok())
-        .and_then(|t| upload(gl, &t).ok())
+
+/// Материал ищется по VMT (там настоящий `$basetexture`), а не по одноимённому VTF:
+/// у героев рядом лежат служебные маски вроде `lina_base.vtf`, это не цвет.
+fn resolve_material(assets: &Assets, name: &str) -> Option<Material> {
+    if let Some(vmt_bytes) = assets.read(&format!("materials/{name}.vmt")) {
+        if let Some(v) = vmt::parse(&String::from_utf8_lossy(&vmt_bytes)) {
+            let alpha_test = ["$alphatest", "$translucent"]
+                .iter()
+                .any(|k| v.keys.get(*k).is_some_and(|x| x.trim() == "1"))
+                || v.shader.contains("alphatest");
+            let data = v
+                .keys
+                .get("$basetexture")
+                .map(|bt| {
+                    bt.trim()
+                        .trim_matches('"')
+                        .replace('\\', "/")
+                        .to_ascii_lowercase()
+                })
+                .and_then(|p| {
+                    let p = p.strip_prefix("materials/").unwrap_or(&p);
+                    let p = p.strip_suffix(".vtf").unwrap_or(p);
+                    assets.read(&format!("materials/{p}.vtf"))
+                });
+            if let Some(data) = data {
+                return Some(Material { data, alpha_test });
+            }
+            // VMT без $basetexture (CustomHero/патч) — пробуем одноимённый VTF.
+            if let Some(data) = assets.read(&format!("materials/{name}.vtf")) {
+                return Some(Material { data, alpha_test });
+            }
+        }
+    }
+    assets
+        .read(&format!("materials/{name}.vtf"))
+        .map(|data| Material { data, alpha_test: false })
+}
+
+fn load_texture(gl: &glow::Context, assets: &Assets, name: &str) -> Option<(glow::Texture, bool)> {
+    let Some(m) = resolve_material(assets, name) else {
+        eprintln!("[preview] нет материала: {name}");
+        return None;
+    };
+    let t = match vtf::parse(&m.data) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("[preview] vtf {name}: {e}");
+            return None;
+        }
+    };
+    let tex = match upload(gl, &t) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("[preview] gl {name}: {e}");
+            return None;
+        }
+    };
+    Some((tex, m.alpha_test))
 }
 
 // ------------------------------------------------------------------ сборка героя
@@ -288,8 +366,14 @@ fn read3(assets: &Assets, stem: &str) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), Str
     Ok((m, v, x))
 }
 
-/// Собирает героя: тело + соседние модели, склеенные по костям в rest-позе.
-fn build_hero(assets: &Assets, body_path: &str, full: bool) -> Result<Hero, String> {
+/// Собирает героя: тело + соседние модели и явные `--part`, склеенные по костям в rest-позе.
+fn build_hero(
+    assets: &Assets,
+    body_path: &str,
+    full: bool,
+    extra_parts: &[String],
+    exclude_paths: &[String],
+) -> Result<Hero, String> {
     let body_stem = body_path.strip_suffix(".mdl").unwrap_or(body_path);
     let (bm, bv, bx) = read3(assets, body_stem)?;
     let body = mdl::load(&bm, &bv, &bx, 0, 0).map_err(|e| e.to_string())?;
@@ -297,15 +381,36 @@ fn build_hero(assets: &Assets, body_path: &str, full: bool) -> Result<Hero, Stri
     let body_world = body_sk.world(&body_sk.rest());
     let mut yup = mdl::y_up(&body);
 
+    let stem_of = |p: &str| p.replace('\\', "/").trim_end_matches(".mdl").to_string();
+    let excluded: Vec<String> = exclude_paths.iter().map(|p| stem_of(p).to_lowercase()).collect();
+    // У арканы/персоны свои детали: не подмешиваем одноимённые детали базовой модели.
+    let variant = ["arcana", "persona"]
+        .into_iter()
+        .find(|v| body_stem.to_ascii_lowercase().contains(v));
+
     // Соседние .mdl в папке героя (оружие/волосы/броня) — кроме тела.
     let folder = match body_stem.rfind('/') {
         Some(i) => &body_stem[..i + 1],
         None => "",
     };
-    let mut parts: Vec<(String, bool)> = vec![(body_stem.to_string(), true)];
+    let mut parts: Vec<(String, bool, bool)> = vec![(body_stem.to_string(), true, true)];
     for p in assets.list(folder, ".mdl") {
         if full && p != format!("{body_stem}.mdl") {
-            parts.push((p.strip_suffix(".mdl").unwrap_or(&p).to_string(), false));
+            let st = stem_of(&p);
+            let lower = st.to_lowercase();
+            if excluded.contains(&lower) {
+                continue;
+            }
+            if variant.is_some_and(|v| !lower.contains(v)) {
+                continue;
+            }
+            parts.push((st, false, false));
+        }
+    }
+    for p in extra_parts {
+        let st = stem_of(p);
+        if !st.is_empty() && !parts.iter().any(|(s, _, _)| s.eq_ignore_ascii_case(&st)) {
+            parts.push((st, false, true));
         }
     }
 
@@ -318,7 +423,7 @@ fn build_hero(assets: &Assets, body_path: &str, full: bool) -> Result<Hero, Stri
     };
     let mut blo = [f32::MAX; 3];
     let mut bhi = [f32::MIN; 3];
-    for (stem, is_body) in parts {
+    for (stem, is_body, explicit) in parts {
         let (m, v, x) = match read3(assets, &stem) {
             Ok(t) => t,
             Err(_) => continue,
@@ -331,12 +436,25 @@ fn build_hero(assets: &Assets, body_path: &str, full: bool) -> Result<Hero, Stri
             Ok(s) => s,
             Err(_) => continue,
         };
-        // Крепление имеет смысл только если кость части совпадает с костью тела.
+        // Крепление имеет смысл, если кости части совпадают с костями тела:
+        // у оружия/аксессуаров это заметная доля скелета, у чужих моделей
+        // (форж-спирит, пьедестал арканы) — почти ничего.
         let matched = sk.bones.iter().filter(|b| body_sk.bones.iter().any(|bb| bb.name == b.name)).count();
-        if !is_body && matched < 3 {
-            continue;
+        if !is_body {
+            let share = matched as f32 / sk.bones.len().max(1) as f32;
+            let blocked = ["arcana", "persona", "pedestal", "forge_spirit", "deathsim", "debris", "_item"]
+                .iter()
+                .any(|bad| stem.contains(bad) && variant != Some(*bad));
+            let skip = if explicit {
+                matched == 0
+            } else {
+                matched < 2 || share < 0.2 || blocked
+            };
+            if skip {
+                continue;
+            }
         }
-        // Кость части -> кость тела по имени (для тела — сама себе).
+        // Кость части -> кость тела по имени: переносим bind-позу части в rest-позу тела.
         let skin: Vec<M34> = sk
             .bones
             .iter()
@@ -352,12 +470,16 @@ fn build_hero(assets: &Assets, body_path: &str, full: bool) -> Result<Hero, Stri
                 }
             })
             .collect();
+        let (mut plo, mut phi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        let mut part_verts: Vec<[f32; 8]> = Vec::new();
+        let mut part_draws: Vec<(i32, i32, String)> = Vec::new();
+        let mut part_indices: Vec<u32> = Vec::new();
         for mesh in &model.meshes {
             let name = model.textures.get(mesh.texture).cloned().unwrap_or_default();
             if name.starts_with("dev/") {
                 continue;
             }
-            let base = hero.verts.len() as u32;
+            let base = part_verts.len() as u32;
             let ident = ident_m34();
             for vt in &mesh.vertices {
                 let mut wsum = 0.0;
@@ -384,22 +506,34 @@ fn build_hero(assets: &Assets, body_path: &str, full: bool) -> Result<Hero, Stri
                     n = apply_rot(m, vt.normal);
                 }
                 n = v3norm(n);
-                if is_body {
-                    for k in 0..3 {
-                        blo[k] = blo[k].min(p[k]);
-                        bhi[k] = bhi[k].max(p[k]);
-                    }
+                for k in 0..3 {
+                    plo[k] = plo[k].min(p[k]);
+                    phi[k] = phi[k].max(p[k]);
                 }
-                hero.verts.push([p[0], p[1], p[2], n[0], n[1], n[2], vt.uv[0], vt.uv[1]]);
+                part_verts.push([p[0], p[1], p[2], n[0], n[1], n[2], vt.uv[0], vt.uv[1]]);
             }
             for &i in &mesh.indices {
-                hero.indices.push(base + i);
+                part_indices.push(base + i);
             }
-            hero.draws.push(Draw {
-                first: base as i32,
-                count: mesh.indices.len() as i32,
-                texname: name,
-            });
+            part_draws.push((base as i32, mesh.indices.len() as i32, name));
+        }
+        if part_verts.is_empty() {
+            continue;
+        }
+        eprintln!("[preview] add {stem}: verts={} draws={} lo={plo:?} hi={phi:?}", part_verts.len(), part_draws.len());
+        let base = hero.verts.len() as u32;
+        for vt in part_verts {
+            hero.verts.push(vt);
+        }
+        for i in part_indices {
+            hero.indices.push(base + i);
+        }
+        for (first, count, name) in part_draws {
+            hero.draws.push(Draw { first: base as i32 + first, count, texname: name });
+        }
+        if is_body {
+            blo = plo;
+            bhi = phi;
         }
     }
     if hero.indices.is_empty() {
@@ -431,7 +565,6 @@ fn build_hero(assets: &Assets, body_path: &str, full: bool) -> Result<Hero, Stri
     hero.center = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
     let ext = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
     hero.radius = (ext[0].max(ext[1]).max(ext[2]) / 2.0).max(1.0);
-    eprintln!("[dbg] verts={} draws={} center={:?} radius={}", hero.verts.len(), hero.draws.len(), hero.center, hero.radius);
     Ok(hero)
 }
 
@@ -439,20 +572,32 @@ fn build_hero(assets: &Assets, body_path: &str, full: bool) -> Result<Hero, Stri
 
 struct Gl {
     program: glow::Program,
+    bg_program: glow::Program,
     vao: glow::VertexArray,
-    draws: Vec<(i32, i32, Option<glow::Texture>)>,
+    bg_vao: glow::VertexArray,
+    draws: Vec<(i32, i32, Option<glow::Texture>, bool)>,
     white: glow::Texture,
-    u_vp: glow::UniformLocation,
-    u_tex: glow::UniformLocation,
-    u_has: glow::UniformLocation,
+    u_vp: Option<glow::UniformLocation>,
+    u_tex: Option<glow::UniformLocation>,
+    u_has: Option<glow::UniformLocation>,
+    u_alpha: Option<glow::UniformLocation>,
+    u_cam: Option<glow::UniformLocation>,
     center: [f32; 3],
     radius: f32,
 }
 
-fn build_gl(gl: &glow::Context, assets: &Assets, body_path: &str, solo: bool) -> Result<Gl, String> {
-    let hero = build_hero(assets, body_path, solo)?;
-    let program = program(gl, VS, FS)?;
-    let mut cache: HashMap<String, Option<glow::Texture>> = HashMap::new();
+fn build_gl(
+    gl: &glow::Context,
+    assets: &Assets,
+    body_path: &str,
+    full: bool,
+    parts: &[String],
+    exclude: &[String],
+) -> Result<Gl, String> {
+    let hero = build_hero(assets, body_path, full, parts, exclude)?;
+    let model_program = program(gl, VS, FS)?;
+    let bg_program = program(gl, BG_VS, BG_FS)?;
+    let mut cache: HashMap<String, Option<(glow::Texture, bool)>> = HashMap::new();
     let mut draws = Vec::new();
     for d in &hero.draws {
         let tex = match cache.get(&d.texname) {
@@ -463,7 +608,10 @@ fn build_gl(gl: &glow::Context, assets: &Assets, body_path: &str, solo: bool) ->
                 t
             }
         };
-        draws.push((d.first, d.count, tex));
+        match tex {
+            Some((t, alpha)) => draws.push((d.first, d.count, Some(t), alpha)),
+            None => draws.push((d.first, d.count, None, false)),
+        }
     }
     // SAFETY: текущий GL-контекст.
     unsafe {
@@ -493,16 +641,37 @@ fn build_gl(gl: &glow::Context, assets: &Assets, body_path: &str, solo: bool) ->
         gl.bind_vertex_array(None);
         gl.bind_buffer(glow::ARRAY_BUFFER, None);
         gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
-        let u_vp = gl.get_uniform_location(program, "u_vp").unwrap();
-        let u_tex = gl.get_uniform_location(program, "u_tex").unwrap();
-        let u_has = gl.get_uniform_location(program, "u_has").unwrap();
+        let bg_vao = gl.create_vertex_array()?;
+        let u_vp = gl.get_uniform_location(model_program, "u_vp");
+        let u_tex = gl.get_uniform_location(model_program, "u_tex");
+        let u_has = gl.get_uniform_location(model_program, "u_has");
+        let u_alpha = gl.get_uniform_location(model_program, "u_alpha");
+        let u_cam = gl.get_uniform_location(model_program, "u_cam");
         let white = white_tex(gl);
-        Ok(Gl { program, vao, draws, white, u_vp, u_tex, u_has, center: hero.center, radius: hero.radius })
+        Ok(Gl {
+            program: model_program,
+            bg_program,
+            vao,
+            bg_vao,
+            draws,
+            white,
+            u_vp,
+            u_tex,
+            u_has,
+            u_alpha,
+            u_cam,
+            center: hero.center,
+            radius: hero.radius,
+        })
     }
 }
 
-fn paint(g: &Gl, gl: &glow::Context, yaw: f32, pitch: f32, zoom: f32) {
-    let dist = g.radius * zoom;
+fn paint(g: &Gl, gl: &glow::Context, yaw: f32, pitch: f32, zoom: f32, aspect: f32) {
+    let fov = 36.0f32;
+    let half_v = (fov * 0.5).to_radians();
+    let tan_v = half_v.tan();
+    let tan_min = tan_v.min(tan_v * aspect.max(0.2));
+    let dist = g.radius / tan_min * 1.15 * zoom;
     let dir = [
         pitch.cos() * yaw.cos(),
         pitch.cos() * yaw.sin(),
@@ -510,31 +679,41 @@ fn paint(g: &Gl, gl: &glow::Context, yaw: f32, pitch: f32, zoom: f32) {
     ];
     let c = g.center;
     let eye = [c[0] + dir[0] * dist, c[1] + dir[1] * dist, c[2] + dir[2] * dist];
-    let near = (dist - g.radius * 2.0).max(0.01);
+    let near = (dist - g.radius * 2.5).max(g.radius * 0.05);
     let far = dist + g.radius * 3.0;
-    let mvp = mul(perspective(40.0, 1.0, near, far), look_at(eye, c, [0.0, 0.0, 1.0]));
+    let mvp = mul(perspective(fov, aspect, near, far), look_at(eye, c, [0.0, 0.0, 1.0]));
     // SAFETY: текущий GL-контекст.
     unsafe {
-        gl.clear_color(0.09, 0.09, 0.10, 1.0);
+        gl.clear_color(0.048, 0.051, 0.060, 1.0);
         gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+        // Фон: мягкий нейтральный градиент, без цветных засветов.
+        gl.disable(glow::DEPTH_TEST);
+        gl.depth_mask(false);
+        gl.use_program(Some(g.bg_program));
+        gl.bind_vertex_array(Some(g.bg_vao));
+        gl.draw_arrays(glow::TRIANGLES, 0, 3);
+        gl.depth_mask(true);
         gl.enable(glow::DEPTH_TEST);
         gl.use_program(Some(g.program));
-        gl.uniform_matrix_4_f32_slice(Some(&g.u_vp), false, &mvp);
-        gl.uniform_1_i32(Some(&g.u_tex), 0);
+        gl.uniform_matrix_4_f32_slice(g.u_vp.as_ref(), false, &mvp);
+        gl.uniform_3_f32(g.u_cam.as_ref(), eye[0], eye[1], eye[2]);
+        gl.uniform_1_i32(g.u_tex.as_ref(), 0);
         gl.active_texture(glow::TEXTURE0);
         gl.bind_vertex_array(Some(g.vao));
-        for &(first, count, tex) in &g.draws {
+        for &(first, count, tex, alpha) in &g.draws {
             match tex {
                 Some(t) => {
                     gl.bind_texture(glow::TEXTURE_2D, Some(t));
-                    gl.uniform_1_f32(Some(&g.u_has), 1.0);
+                    gl.uniform_1_f32(g.u_has.as_ref(), 1.0);
                 }
                 None => {
                     gl.bind_texture(glow::TEXTURE_2D, Some(g.white));
-                    gl.uniform_1_f32(Some(&g.u_has), 0.0);
+                    gl.uniform_1_f32(g.u_has.as_ref(), 0.0);
                 }
             }
-            gl.draw_elements(glow::TRIANGLES, count, glow::UNSIGNED_INT, first);
+            gl.uniform_1_f32(g.u_alpha.as_ref(), if alpha { 1.0 } else { 0.0 });
+            // glow ждёт смещение в байтах, а не индекс вершины.
+            gl.draw_elements(glow::TRIANGLES, count, glow::UNSIGNED_INT, first * 4);
         }
         gl.bind_vertex_array(None);
     }
@@ -547,13 +726,19 @@ struct Ctx {
     body: String,
     assets: Assets,
     full: bool,
+    parts: Vec<String>,
+    exclude: Vec<String>,
 }
+
+const HOME_YAW: f32 = std::f32::consts::PI + 0.9;
+const HOME_PITCH: f32 = 0.25;
 
 struct PreviewApp {
     ctx: Arc<Mutex<Ctx>>,
     interactive: bool,
     out: PathBuf,
     frame: u32,
+    shot: bool,
     yaw: f32,
     pitch: f32,
     zoom: f32,
@@ -562,48 +747,102 @@ struct PreviewApp {
 impl eframe::App for PreviewApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let rect = ui.max_rect();
-        ui.horizontal(|ui| {
-            if ui.button("−").clicked() {
-                self.zoom = (self.zoom * 1.25).min(40.0);
-            }
-            if ui.button("+").clicked() {
-                self.zoom = (self.zoom * 0.8).max(0.6);
-            }
-            ui.label(format!("zoom {:.1}", self.zoom));
-        });
-        let orbit = egui::Rect::from_min_max(egui::pos2(rect.min.x, ui.cursor().min.y), rect.max);
+        let mut changed = false;
         if self.interactive {
-            let resp = ui.interact(orbit, egui::Id::new("orbit"), egui::Sense::drag());
+            let resp = ui.interact(rect, egui::Id::new("orbit"), egui::Sense::drag());
             if resp.dragged() {
                 let d = resp.drag_delta();
                 self.yaw += d.x * 0.01;
                 self.pitch = (self.pitch + d.y * 0.01).clamp(-1.45, 1.45);
+                changed = true;
             }
-            let scroll = ui.input(|i| i.zoom_delta());
+            let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
             if scroll != 0.0 {
-                self.zoom = (self.zoom * (1.0 - scroll * 0.1)).clamp(0.6, 40.0);
+                self.zoom = (self.zoom * (-scroll * 0.0015).exp()).clamp(0.35, 6.0);
+                changed = true;
+            } else if pinch != 0.0 {
+                self.zoom = (self.zoom / pinch).clamp(0.35, 6.0);
+                changed = true;
             }
-            ui.ctx().request_repaint();
-        }
-        let ctx = self.ctx.clone();
-        let (yaw, pitch, zoom) = (self.yaw, self.pitch, self.zoom);
-        ui.painter().add(egui::PaintCallback {
-            rect: orbit,
-            callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_info, p| {
-                let mut c = ctx.lock().unwrap();
-                if c.gl.is_none() {
-                    match build_gl(p.gl(), &c.assets, &c.body, c.full) {
-                        Ok(g) => c.gl = Some(g),
-                        Err(e) => eprintln!("[preview] build_gl: {e}"),
+            ui.painter().add(egui::PaintCallback {
+                rect,
+                callback: Arc::new(eframe::egui_glow::CallbackFn::new({
+                    let ctx = self.ctx.clone();
+                    let (yaw, pitch, zoom) = (self.yaw, self.pitch, self.zoom);
+                    move |info, p| {
+                        let mut c = ctx.lock().unwrap();
+                        if c.gl.is_none() {
+                            match build_gl(p.gl(), &c.assets, &c.body, c.full, &c.parts, &c.exclude) {
+                                Ok(g) => c.gl = Some(g),
+                                Err(e) => eprintln!("[preview] build_gl: {e}"),
+                            }
+                        }
+                        if let Some(g) = &c.gl {
+                            let vp = info.viewport_in_pixels();
+                            let aspect = vp.width_px.max(1) as f32 / vp.height_px.max(1) as f32;
+                            paint(g, p.gl(), yaw, pitch, zoom, aspect);
+                        }
                     }
-                }
-                if let Some(g) = &c.gl {
-                    paint(g, p.gl(), yaw, pitch, zoom);
-                }
-            })),
-        });
+                })),
+            });
+            egui::Area::new(egui::Id::new("controls"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -12.0))
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgba_unmultiplied(14, 15, 18, 220))
+                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 18)))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::symmetric(6, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.button("−").clicked() {
+                                    self.zoom = (self.zoom * 1.2).min(6.0);
+                                }
+                                if ui.button("+").clicked() {
+                                    self.zoom = (self.zoom / 1.2).max(0.35);
+                                }
+                                if ui.button("Сброс").clicked() {
+                                    self.yaw = HOME_YAW;
+                                    self.pitch = HOME_PITCH;
+                                    self.zoom = 1.0;
+                                }
+                            });
+                        });
+                });
+            egui::Area::new(egui::Id::new("hint"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(12.0, -12.0))
+                .show(ui.ctx(), |ui| {
+                    ui.label(
+                        egui::RichText::new("ЛКМ — вращение · колесо — масштаб")
+                            .size(12.0)
+                            .color(egui::Color32::from_rgb(150, 148, 142)),
+                    );
+                });
+        } else {
+            let ctx = self.ctx.clone();
+            let aspect = rect.width() / rect.height().max(1.0);
+            let (yaw, pitch, zoom) = (self.yaw, self.pitch, self.zoom);
+            ui.painter().add(egui::PaintCallback {
+                rect,
+                callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_info, p| {
+                    let mut c = ctx.lock().unwrap();
+                    if c.gl.is_none() {
+                        match build_gl(p.gl(), &c.assets, &c.body, c.full, &c.parts, &c.exclude) {
+                            Ok(g) => c.gl = Some(g),
+                            Err(e) => eprintln!("[preview] build_gl: {e}"),
+                        }
+                    }
+                    if let Some(g) = &c.gl {
+                        paint(g, p.gl(), yaw, pitch, zoom, aspect);
+                    }
+                })),
+            });
+        }
         self.frame += 1;
-        if !self.interactive && self.frame >= 2 {
+        if !self.interactive && !self.shot && self.frame >= 2 {
+            self.shot = true;
             let path = self.out.clone();
             let vctx = ui.ctx().clone();
             ui.ctx().request_screenshot(move |img| {
@@ -612,6 +851,8 @@ impl eframe::App for PreviewApp {
                 }
                 vctx.send_viewport_cmd(egui::ViewportCommand::Close);
             });
+        } else if changed {
+            ui.ctx().request_repaint();
         }
     }
 }
@@ -648,14 +889,19 @@ fn main() {
     let out = args.out.clone();
     let body = args.model.clone();
     let full = args.full;
-    let ctx = Arc::new(Mutex::new(Ctx { gl: None, body, assets, full }));
+    let parts = args.parts.clone();
+    let exclude = args.exclude.clone();
+    let ctx = Arc::new(Mutex::new(Ctx { gl: None, body, assets, full, parts, exclude }));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_title("Dota 6.84 — 3D")
             .with_inner_size(egui::vec2(size as f32, size as f32))
+            .with_min_inner_size(if interactive { egui::vec2(360.0, 360.0) } else { egui::vec2(64.0, 64.0) })
             .with_position(if interactive { egui::pos2(200.0, 200.0) } else { egui::pos2(-6000.0, -6000.0) })
             .with_decorations(true)
             .with_resizable(interactive),
         depth_buffer: 24,
+        multisampling: 4,
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
@@ -663,15 +909,22 @@ fn main() {
     let res = eframe::run_native(
         "preview",
         options,
-        Box::new(move |_| Ok(Box::new(PreviewApp {
-            ctx: ctx_paint.clone(),
-            interactive,
-            out: out.clone(),
-            frame: 0,
-            yaw: std::f32::consts::PI + 0.9,
-            pitch: 0.25,
-            zoom: 3.2,
-        }))),
+        Box::new(move |cc| {
+            let mut visuals = egui::Visuals::dark();
+            visuals.window_fill = egui::Color32::from_rgb(15, 16, 19);
+            visuals.panel_fill = egui::Color32::from_rgb(15, 16, 19);
+            cc.egui_ctx.set_visuals(visuals);
+            Ok(Box::new(PreviewApp {
+                ctx: ctx_paint.clone(),
+                interactive,
+                out: out.clone(),
+                frame: 0,
+                shot: false,
+                yaw: HOME_YAW,
+                pitch: HOME_PITCH,
+                zoom: 1.0,
+            }))
+        }),
     );
     if let Err(e) = res {
         eprintln!("eframe: {e}");

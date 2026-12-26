@@ -93,6 +93,7 @@ pub struct ItemEntry {
     pub base_mod: String,
     pub pedestal_mod: String,
     pub attached: Vec<String>,
+    pub hide_slots: Vec<String>,
     pub raw_hero: String,
     pub display_hero: String,
 }
@@ -112,12 +113,14 @@ pub struct HeroData {
 pub struct Database {
     pub heroes: BTreeMap<String, HeroData>,
     pub hero_body_models: HashMap<String, String>,
+    /// Слот -> базовая модель предмета по героям (для скрытия конфликтующих слотов).
+    pub hero_default_slots: HashMap<String, BTreeMap<String, String>>,
     pub hero_npc_pcfs: HashMap<String, String>,
     pub hero_sound_files: HashMap<String, String>,
     pub hero_ambient_items: HashMap<String, AmbientInfo>,
 }
 
-type Visuals = (BTreeMap<String, String>, BTreeMap<String, String>, BTreeMap<String, String>, String, String, Vec<String>);
+type Visuals = (BTreeMap<String, String>, BTreeMap<String, String>, BTreeMap<String, String>, String, String, Vec<String>, Vec<String>);
 
 fn parse_visuals(visuals: &Vdf) -> Visuals {
     let mut particle_mods = BTreeMap::new();
@@ -126,6 +129,7 @@ fn parse_visuals(visuals: &Vdf) -> Visuals {
     let mut base_body_model = String::new();
     let mut portrait_bg_model = String::new();
     let mut attached_systems: Vec<String> = Vec::new();
+    let mut hide_slots: Vec<String> = Vec::new();
 
     for (vis_key, vis_val) in visuals.obj_pairs() {
         if !vis_val.is_obj() {
@@ -150,6 +154,11 @@ fn parse_visuals(visuals: &Vdf) -> Visuals {
             "portrait_background_model" if !asset.is_empty() => {
                 portrait_bg_model = asset.replace('\\', "/");
             }
+            "hide_slot" if !asset.is_empty() => {
+                if !hide_slots.contains(&asset.to_string()) {
+                    hide_slots.push(asset.to_string());
+                }
+            }
             _ => {}
         }
         if vis_key.contains("attached_particlesystem") {
@@ -158,7 +167,7 @@ fn parse_visuals(visuals: &Vdf) -> Visuals {
             }
         }
     }
-    (particle_mods, icon_mods, sound_mods, base_body_model, portrait_bg_model, attached_systems)
+    (particle_mods, icon_mods, sound_mods, base_body_model, portrait_bg_model, attached_systems, hide_slots)
 }
 
 const SLOT_KEYWORDS: &[&str] = &["head", "arms", "shoulder", "back", "belt", "legs", "tail", "neck", "misc", "mount", "offhand"];
@@ -171,6 +180,7 @@ pub fn build(vpk: &mut Vpk) -> Result<Database, String> {
     let mut db = Database {
         heroes: BTreeMap::new(),
         hero_body_models: HashMap::new(),
+        hero_default_slots: HashMap::new(),
         hero_npc_pcfs: HashMap::new(),
         hero_sound_files: HashMap::new(),
         hero_ambient_items: HashMap::new(),
@@ -218,7 +228,7 @@ pub fn build(vpk: &mut Vpk) -> Result<Database, String> {
         let model_path = item.get("model_player").and_then(|v| v.as_str()).unwrap_or("");
         let prefab = item.get("prefab").and_then(|v| v.as_str()).unwrap_or("");
         let pcf_file = norm(item.get("particle_file").and_then(|v| v.as_str()).unwrap_or(""));
-        let (particle_mods, icon_mods, sound_mods, base_body_model, portrait_bg_model, attached_systems) =
+        let (particle_mods, icon_mods, sound_mods, base_body_model, portrait_bg_model, attached_systems, hide_slots) =
             parse_visuals(item.get("visuals").unwrap_or(&Vdf::Str(String::new())));
 
         if model_path.is_empty() {
@@ -270,6 +280,14 @@ pub fn build(vpk: &mut Vpk) -> Result<Database, String> {
                         .insert(raw_hero.to_string(), format!("models/heroes/{}/{}/{}.mdl", parts[2], parts[2], parts[2]));
                 }
             }
+            if prefab == "default_item" {
+                // Как в прототипе: слот перезаписываем, если модель из папки того же героя.
+                let slots_map = db.hero_default_slots.entry(raw_hero.to_string()).or_default();
+                let own_hero = format!("/{}/", raw_hero);
+                if !slots_map.contains_key(&slot) || m_lower.contains(&own_hero) {
+                    slots_map.insert(slot.clone(), clean_model.clone());
+                }
+            }
 
             let tag = if prefab == "default_item" { "БАЗА" } else { "СКИН" };
             let entry = ItemEntry {
@@ -285,6 +303,7 @@ pub fn build(vpk: &mut Vpk) -> Result<Database, String> {
                 base_mod: base_body_model.clone(),
                 pedestal_mod: portrait_bg_model.clone(),
                 attached: attached_systems.clone(),
+                hide_slots: hide_slots.clone(),
                 raw_hero: raw_hero.to_string(),
                 display_hero: disp.clone(),
             };

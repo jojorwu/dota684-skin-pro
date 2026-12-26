@@ -27,6 +27,7 @@ ITEMS_GAME = """"items_game"
         {
             "name" "Base Weapon"
             "prefab" "default_item"
+            "image_inventory" "econ/base"
             "item_slot" "weapon"
             "used_by_heroes" { "npc_dota_hero_nevermore" "1" }
             "model_player" "models/items/shadow_fiend/base/base.mdl"
@@ -34,6 +35,8 @@ ITEMS_GAME = """"items_game"
         "item_arcana_skin"
         {
             "name" "Arcana Skin"
+            "image_inventory" "econ/arcana"
+            "item_rarity" "arcana"
             "item_slot" "weapon"
             "model_player" "models/items/shadow_fiend/arcana/arcana.mdl"
             "particle_file" "particles/units/heroes/hero_nevermore/arcana.pcf"
@@ -145,6 +148,7 @@ def main():
     patched_ig = open(os.path.join(tmp, "scripts/items/items_game.txt"), encoding="utf-8").read()
     assert "arcana_glow" in patched_ig, "visuals не перенесены"
     assert "arcana.pcf" in patched_ig
+    assert "econ/arcana" in patched_ig and "econ/base" not in patched_ig, "метаданные предмета не перенесены"
     # Звуки
     snd = open(os.path.join(tmp, "scripts/game_sounds_heroes/game_sounds_nevermore.txt"), encoding="utf-8").read()
     assert "arcana" in snd, "звуки не пропатчены"

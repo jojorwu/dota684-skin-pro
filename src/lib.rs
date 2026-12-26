@@ -31,8 +31,9 @@ fn get_hero_info(hero: &str) -> PyResult<String> {
 }
 
 #[pyfunction]
-fn get_preview(hero: &str, source_id: &str) -> PyResult<String> {
-    serde_json::to_string(&api::get_preview(hero, source_id).map_err(err)?).map_err(err)
+#[pyo3(signature = (hero, source_id, target_id = ""))]
+fn get_preview(hero: &str, source_id: &str, target_id: &str) -> PyResult<String> {
+    serde_json::to_string(&api::get_preview(hero, source_id, target_id).map_err(err)?).map_err(err)
 }
 
 #[pyfunction]

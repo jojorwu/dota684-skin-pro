@@ -41,8 +41,8 @@ def get_hero_info(hero: str) -> dict:
     return _call(_mod.get_hero_info, hero)
 
 
-def get_preview(hero: str, source_id: str = "") -> dict:
-    return _call(_mod.get_preview, hero, source_id)
+def get_preview(hero: str, source_id: str = "", target_id: str = "") -> dict:
+    return _call(_mod.get_preview, hero, source_id, target_id)
 
 
 def apply_skin(hero: str, target_id: str, source_id: str) -> dict:
